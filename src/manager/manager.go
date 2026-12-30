@@ -61,6 +61,9 @@ func Initialize(cfg config.Config) {
 
 	// Go through config and start servers for each server
 	for name, serverCfg := range cfg.Servers {
+		if serverCfg.Access == nil && cfg.Defaults.Access != nil {
+			serverCfg.Access = cfg.Defaults.Access
+		}
 		err := Create(name, serverCfg)
 		if err != nil {
 			log.Fatal(err)
