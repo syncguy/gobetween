@@ -1,0 +1,61 @@
+name: Legacy defaults.access
+on:
+  push:
+    branches: [win2008r2]
+    paths:
+      - 'src/config/config.go'
+      - 'src/manager/manager.go'
+      - 'test/**'
+      - '.github/workflows/legacy-defaults-access.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qualify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+      GOFLAGS: -mod=readonly
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: |
+            go.sum
+            src/go.sum
+      - name: Test upstream suite and legacy ACL via loopback
+        run: go test -v -count=1 -timeout=3m ./test/...
+      - name: Negative control (remove inheritance on the runner only)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          backup="$(mktemp)"
+          cp src/manager/manager.go "$backup"
+          trap 'cp "$backup" src/manager/manager.go; rm -f "$backup"' EXIT
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("src/manager/manager.go")
+          s = p.read_bytes()
+          needle = b"\t\tif serverCfg.Access == nil && cfg.Defaults.Access != nil {\n\t\t\tserverCfg.Access = cfg.Defaults.Access\n\t\t}\n"
+          assert s.count(needle) == 1
+          p.write_bytes(s.replace(needle, b"", 1))
+          PY
+          if go test -v -count=1 -timeout=1m -run '^TestLegacyDefaultsAccess$/^toml$/^inherit_deny$' ./test > "$RUNNER_TEMP/negative.log" 2>&1; then
+            cat "$RUNNER_TEMP/negative.log"
+            echo "Negative control unexpectedly passed"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/negative.log"
+          grep -F 'effective ACL differs: wrong inheritance/override' "$RUNNER_TEMP/negative.log"
+          echo "Negative control: removed inheritance correctly detected"
+      - name: Verify checkout unchanged
+        if: always()
+        run: git diff --exit-code
