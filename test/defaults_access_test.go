@@ -7,13 +7,16 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/yyyar/gobetween/config"
 	"github.com/yyyar/gobetween/manager"
+	"github.com/yyyar/gobetween/metrics"
 	"github.com/yyyar/gobetween/utils/codec"
 )
 
@@ -27,6 +30,8 @@ func TestLegacyDefaultsAccess(t *testing.T) {
 	cases := []scenario{
 		{"inherit_deny", "deny", "", "deny"},
 		{"inherit_allow", "allow", "", "allow"},
+		{"inherit_default_deny_no_match", "fallback_deny", "", "fallback_deny"},
+		{"inherit_default_allow_no_match", "fallback_allow", "", "fallback_allow"},
 		{"local_allow_overrides_default", "deny", "allow", "allow"},
 		{"local_deny_overrides_default", "allow", "deny", "deny"},
 		{"local_without_default", "", "deny", "deny"},
@@ -97,20 +102,33 @@ func runLegacyAccess(t *testing.T, format, global, local, effective string) {
 	bind := reservation.Addr().String()
 	_ = reservation.Close()
 
-	// Both fixtures exercise first-match ordering, not merely the default.
-	rules := func(mode string) (string, string) {
-		if mode == "allow" {
-			return "allow 127.0.0.1", "deny 127.0.0.1"
+	// Exercise first-match ordering and both fallback decisions when no rule matches.
+	acl := func(mode string) config.AccessConfig {
+		if strings.HasPrefix(mode, "fallback_") {
+			return config.AccessConfig{
+				Default: strings.TrimPrefix(mode, "fallback_"),
+				Rules:   []string{"allow 192.0.2.1"},
+			}
 		}
-		return "deny 127.0.0.1", "allow 127.0.0.1"
+		if mode == "allow" {
+			return config.AccessConfig{Default: "deny", Rules: []string{"allow 127.0.0.1", "deny 127.0.0.1"}}
+		}
+		return config.AccessConfig{Default: "deny", Rules: []string{"deny 127.0.0.1", "allow 127.0.0.1"}}
+	}
+	quotedRules := func(rules []string) string {
+		quoted := make([]string, len(rules))
+		for i, rule := range rules {
+			quoted[i] = fmt.Sprintf("%q", rule)
+		}
+		return strings.Join(quoted, ", ")
 	}
 	var data string
 	switch format {
 	case "toml":
 		data = "[defaults]\n"
 		block := func(section, mode string) string {
-			a, b := rules(mode)
-			return fmt.Sprintf("[%s]\ndefault = \"deny\"\nrules = [%q, %q]\n", section, a, b)
+			c := acl(mode)
+			return fmt.Sprintf("[%s]\ndefault = %q\nrules = [%s]\n", section, c.Default, quotedRules(c.Rules))
 		}
 		if global != "" {
 			data += block("defaults.access", global)
@@ -122,8 +140,8 @@ func runLegacyAccess(t *testing.T, format, global, local, effective string) {
 		data += fmt.Sprintf("[servers.lab.discovery]\nkind = \"static\"\nstatic_list = [%q]\n", backend.Addr().String())
 	case "json":
 		block := func(mode string) string {
-			a, b := rules(mode)
-			return fmt.Sprintf("\"access\":{\"default\":\"deny\",\"rules\":[%q,%q]}", a, b)
+			c := acl(mode)
+			return fmt.Sprintf("\"access\":{\"default\":%q,\"rules\":[%s]}", c.Default, quotedRules(c.Rules))
 		}
 		data = "{\"defaults\":{"
 		if global != "" {
@@ -142,6 +160,9 @@ func runLegacyAccess(t *testing.T, format, global, local, effective string) {
 	if err := codec.Decode(data, &cfg, format); err != nil {
 		t.Fatal(err)
 	}
+	// Initialize the real metrics collectors before starting manager goroutines.
+	// The metrics listener is isolated on loopback and the fixture process exits at the end.
+	metrics.Start(config.MetricsConfig{Enabled: true, Bind: "127.0.0.1:0"})
 	manager.Initialize(cfg)
 	server, ok := manager.Get("lab").(config.Server)
 	if !ok {
@@ -152,12 +173,42 @@ func runLegacyAccess(t *testing.T, format, global, local, effective string) {
 			t.Fatal("effective ACL differs: expected no access configuration")
 		}
 	} else {
-		a, b := rules(effective)
-		if server.Access == nil || server.Access.Default != "deny" ||
-			len(server.Access.Rules) != 2 || server.Access.Rules[0] != a || server.Access.Rules[1] != b {
+		expected := acl(effective)
+		if server.Access == nil || server.Access.Default != expected.Default ||
+			!slices.Equal(server.Access.Rules, expected.Rules) {
 			t.Fatal("effective ACL differs: wrong inheritance/override")
 		}
 	}
+
+	// The scheduler publishes the number of discovered backends when it receives
+	// backend statistics. Confirm discovery before any denial assertion so that
+	// an unavailable route cannot masquerade as ACL enforcement.
+	ready := false
+	for deadline := time.Now().Add(8 * time.Second); !ready && time.Now().Before(deadline); {
+		families, err := prometheus.DefaultGatherer.Gather()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, family := range families {
+			if family.GetName() != "gobetween_server_count" {
+				continue
+			}
+			for _, metric := range family.GetMetric() {
+				for _, label := range metric.GetLabel() {
+					if label.GetName() == "server" && label.GetValue() == "lab" && metric.GetGauge().GetValue() == 1 {
+						ready = true
+					}
+				}
+			}
+		}
+		if !ready {
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	if !ready {
+		t.Fatal("backend discovery not ready")
+	}
+	t.Log("backend discovery ready: one backend")
 
 	readGreeting := func() (string, error) {
 		conn, err := net.DialTimeout("tcp", bind, 500*time.Millisecond)
@@ -172,7 +223,7 @@ func runLegacyAccess(t *testing.T, format, global, local, effective string) {
 		n, err := io.ReadFull(conn, buf)
 		return string(buf[:n]), err
 	}
-	if effective == "deny" {
+	if effective == "deny" || effective == "fallback_deny" {
 		// TCP must have been accepted, then rejected without contacting backend.
 		conn, err := net.DialTimeout("tcp", bind, time.Second)
 		if err != nil {
