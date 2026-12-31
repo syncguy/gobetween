@@ -68,17 +68,19 @@ func TestStartupReadiness(t *testing.T){
 	// interactive startup must still be tested on the physical workstation.
 	for _,c:=range []struct{
 		name string
-		hasListener,listenerOK,done,registered,desktop,locked,offHours,auditFails,want bool
+		hasListener,listenerOK,done,registered,desktop,locked,offHours,auditFails,want,sessionUnavailable bool
 	}{
-		{"ready",true,true,false,true,true,false,false,false,true},
-		{"no listener",false,true,false,true,true,false,false,false,false},
-		{"listener unavailable",true,false,false,true,true,false,false,false,false},
-		{"listener stopped",true,true,true,true,true,false,false,false,false},
-		{"no WTS",true,true,false,false,true,false,false,false,false},
-		{"nondefault desktop",true,true,false,true,false,false,false,false,false},
-		{"locked",true,true,false,true,true,true,false,false,false},
-		{"outside schedule",true,true,false,true,true,false,true,false,false},
-		{"audit fails",true,true,false,true,true,false,false,true,false},
+		{"ready",true,true,false,true,true,false,false,false,true,false},
+		{"no listener",false,true,false,true,true,false,false,false,false,false},
+		{"listener unavailable",true,false,false,true,true,false,false,false,false,false},
+		{"listener stopped",true,true,true,true,true,false,false,false,false,false},
+		{"no WTS",true,true,false,false,true,false,false,false,false,false},
+		{"nondefault desktop",true,true,false,true,false,false,false,false,false,false},
+		{"locked",true,true,false,true,true,true,false,false,false,false},
+		{"outside schedule",true,true,false,true,true,false,true,false,false,false},
+		{"audit fails",true,true,false,true,true,false,false,true,false,false},
+		{"disconnected session",true,true,false,true,true,false,false,false,false,true},
+		{"unknown WTS state",true,true,false,true,true,false,false,false,false,true},
 	}{
 		t.Run(c.name,func(t *testing.T){
 			var hours workHours
@@ -87,7 +89,8 @@ func TestStartupReadiness(t *testing.T){
 			if c.auditFails{logger=log.New(failedStartupAudit{},"",0)}
 			b:=newBroker(3,hours,logger)
 			b.now=func()time.Time{return time.Date(2026,1,5,8,0,0,0,time.UTC)}
-			a:=&application{b:b,listenerOK:c.listenerOK,registered:c.registered,locked:c.locked,desktopCheck:func()bool{return c.desktop}}
+			b.sessionReady=func()bool{return !c.sessionUnavailable&&c.desktop}
+			a:=&application{b:b,listenerOK:c.listenerOK,registered:c.registered,locked:c.locked,desktopCheck:func()bool{return c.desktop},sessionCheck:func()bool{return !c.sessionUnavailable}}
 			if c.hasListener{
 				a.listener=&listener{done:make(chan struct{})}
 				if c.done{close(a.listener.done)}
@@ -218,7 +221,7 @@ func TestNativeSingleInstanceActivation(t *testing.T){
 	if binary:=os.Getenv("APPROVE_LAB_EXE");binary!=""{
 		actualCtx,stop:=context.WithTimeout(context.Background(),12*time.Second);defer stop()
 		out,e:=exec.CommandContext(actualCtx,binary,"--version").CombinedOutput()
-		if e!=nil||!strings.Contains(string(out),"Gobetween Approve v1.1"){t.Fatalf("packaged --version with mutex: %v %q",e,out)}
+		if e!=nil||!strings.Contains(string(out),"Gobetween Approve v1.2"){t.Fatalf("packaged --version with mutex: %v %q",e,out)}
 		missing:=filepath.Join(dir,"does-not-exist.json")
 		out,e=exec.CommandContext(actualCtx,binary,"--check-config","--config",missing).CombinedOutput()
 		var exitErr *exec.ExitError
@@ -266,4 +269,42 @@ func TestOccupiedPortMessage(t *testing.T){
 	h,already,e:=claimInstance()
 	if e!=nil||already||h==0{t.Fatal("startup failure leaked mutex",already,e)}
 	closeHandle.Call(h)
+}
+
+
+func TestWTSStateGuard(t *testing.T){
+	// WTS_CONNECTSTATE_CLASS values 0..9 and unknown enum. A native buffer has
+	// exactly four bytes, and every returned nonnil buffer must be freed.
+	for _,state:=range []uint32{0,1,2,3,4,5,6,7,8,9,0xffffffff}{
+		freed:=0
+		ptr:=unsafe.Pointer(&state)
+		got:=queryActiveSession(func(buf *unsafe.Pointer,size *uint32)bool{*buf=ptr;*size=4;return true},
+			func(p unsafe.Pointer){if p!=ptr{t.Fatal("wrong WTS free pointer")};freed++})
+		if got!=(state==0)||freed!=1{t.Fatal("WTS enum/free",state,got,freed)}
+	}
+	for _,c:=range []struct{name string;ok,withBuffer,unaligned bool;size uint32}{
+		{"API failure with allocation",false,true,false,4},
+		{"API failure no allocation",false,false,false,0},
+		{"missing buffer",true,false,false,4},
+		{"truncated buffer",true,true,false,2},
+		{"wrong enum size",true,true,false,8},
+		{"unaligned buffer",true,true,true,4},
+	}{
+		t.Run(c.name,func(t *testing.T){
+			var aligned [2]uint32
+			ptr:=unsafe.Pointer(&aligned[0])
+			if c.unaligned{ptr=unsafe.Add(ptr,1)}
+			if !c.withBuffer{ptr=nil}
+			freed:=0
+			got:=queryActiveSession(func(buf *unsafe.Pointer,size *uint32)bool{*buf=ptr;*size=c.size;return c.ok},
+				func(p unsafe.Pointer){if p!=ptr{t.Fatal("wrong WTS free pointer")};freed++})
+			want:=0;if ptr!=nil{want=1}
+			if got||freed!=want{t.Fatal("malformed WTS result accepted or not freed",got,freed)}
+		})
+	}
+	// Verify actual dynamic calls can be resolved on the CI Windows runner.
+	// It need not be an active interactive session, so do not claim real
+	// NT6.1 WTS/lock/disconnect behavior from this observation.
+	if wtsQuerySession.Find()!=nil||wtsFreeMemory.Find()!=nil{t.Fatal("native WTS APIs missing on Windows runner")}
+	t.Logf("native WTSConnectState query called; runner WTSActive=%t (not physical NT6.1)",wtsSessionActive())
 }

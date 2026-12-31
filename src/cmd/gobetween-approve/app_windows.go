@@ -72,6 +72,8 @@ var (
 	getUserObjectInfo=user32.NewProc("GetUserObjectInformationW")
 	wtsRegister=wtsapi32.NewProc("WTSRegisterSessionNotification")
 	wtsUnregister=wtsapi32.NewProc("WTSUnRegisterSessionNotification")
+	wtsQuerySession=wtsapi32.NewProc("WTSQuerySessionInformationW")
+	wtsFreeMemory=wtsapi32.NewProc("WTSFreeMemory")
 	registerWindowMessage=user32.NewProc("RegisterWindowMessageW")
 	findWindow=user32.NewProc("FindWindowW")
 	createMutex=kernel32.NewProc("CreateMutexW")
@@ -158,6 +160,7 @@ type application struct {
 	taskbarMessage,activationMessage uint32
 	confirmingExit bool
 	desktopCheck func() bool // test seam; production always checks the input desktop
+	sessionCheck func() bool // test seam; production always queries WTSConnectState
 	exitQuestion func(uintptr)bool // test seam; production always asks via MessageBoxW
 	activationCount int // count only in tests
 	testMode bool
@@ -218,20 +221,55 @@ func desktopName(h uintptr) string {
 	if ok==0 {return ""}
 	return syscall.UTF16ToString(name[:])
 }
-func inputDesktopAvailable() bool {
+const (
+	wtsCurrentSession=0xffffffff // DWORD WTS_CURRENT_SESSION
+	wtsConnectState=8 // WTS_INFO_CLASS.WTSConnectState
+	wtsActive=0 // WTS_CONNECTSTATE_CLASS.WTSActive
+)
+
+// The native API returns an allocated buffer containing a 32-bit enum, not a
+// string or pointer-sized integer. Unknown/truncated/malformed/failure results
+// are not authority; every nonnil returned buffer is released.
+func queryActiveSession(query func(*unsafe.Pointer,*uint32)bool,free func(unsafe.Pointer)) bool {
+	var buf unsafe.Pointer
+	var size uint32
+	ok:=query(&buf,&size)
+	if buf!=nil{defer free(buf)}
+	if !ok || buf==nil || size!=4 || uintptr(buf)%unsafe.Alignof(uint32(0))!=0 {return false}
+	return *(*uint32)(buf)==wtsActive
+}
+func wtsSessionActive() bool {
+	if wtsQuerySession.Find()!=nil || wtsFreeMemory.Find()!=nil{return false}
+	return queryActiveSession(func(buf *unsafe.Pointer,size *uint32)bool{
+		r,_,_:=wtsQuerySession.Call(0,wtsCurrentSession,wtsConnectState,uintptr(unsafe.Pointer(buf)),uintptr(unsafe.Pointer(size)))
+		return r!=0
+	},func(buf unsafe.Pointer){wtsFreeMemory.Call(uintptr(buf))})
+}
+func inputDesktopDefault() bool {
 	h,_,_:=openInputDesktop.Call(0,0,1) // DESKTOP_READOBJECTS; never switch desktops
 	if h==0 {return false}
 	defer closeDesktop.Call(h)
+	return strings.EqualFold(desktopName(h),"Default")
+}
+func inputDesktopAvailable() bool {
+	// Called on the locked GUI thread only. The GUI must belong to Default.
 	tid,_,_:=getCurrentThread.Call()
 	own,_,_:=getThreadDesktop.Call(tid)
-	inName,ownName:=desktopName(h),desktopName(own)
-	return inName!="" && strings.EqualFold(inName,"Default") && strings.EqualFold(inName,ownName)
+	return strings.EqualFold(desktopName(own),"Default") && inputDesktopDefault()
+}
+func currentSessionReady() bool {
+	// Worker goroutines must not inspect their own thread desktop. The GUI
+	// desktop was checked at arm; this fresh local session check independently
+	// verifies WTSActive plus a currently accessible Default input desktop.
+	// Disconnected sessions may have a Default desktop for future reconnects.
+	return wtsSessionActive() && inputDesktopDefault() && wtsSessionActive()
 }
 func (a *application) refreshAvailability() {
 	if a.listener!=nil { select {case <-a.listener.done:a.listenerOK=false;default:} }
 	_,was,_,_,_:=a.b.state()
 	check:=a.desktopCheck;if check==nil{check=inputDesktopAvailable}
-	available:=a.registered && !a.locked && a.listenerOK && a.listener!=nil && check()
+	session:=a.sessionCheck;if session==nil{session=wtsSessionActive}
+	available:=a.registered && !a.locked && a.listenerOK && a.listener!=nil && session() && check()
 	if available!=was { a.b.availableSet(available) }
 }
 // Only the first successful initialization may invoke this. Unlock and later
@@ -471,6 +509,7 @@ func run(path string,check bool) error {
 	f,err:=openLog(c,path);if err!=nil{return err};defer f.Close()
 	logger:=log.New(f,"",log.LstdFlags)
 	b:=newBroker(c.MaxPending,hours,logger)
+	b.sessionReady=currentSessionReady // immutable before the listener starts
 	l,err:=net.Listen("tcp",c.Listen)
 	if err!=nil{
 		if errors.Is(err,syscall.Errno(10048)){return fmt.Errorf("Адрес прослушивания %s занят другим процессом. Выберите свободный порт.",c.Listen)}
@@ -510,7 +549,7 @@ func main() {
 	check:=flag.Bool("check-config",false,"validate config and key without listening")
 	version:=flag.Bool("version",false,"print version and exit")
 	flag.Parse()
-	if *version {fmt.Printf("Gobetween Approve v1.1 (%s)\n",revision);return}
+	if *version {fmt.Printf("Gobetween Approve v1.2 (%s)\n",revision);return}
 	if err:=run(*cfg,*check);err!=nil {
 		fmt.Fprintln(os.Stderr,err)
 		if !*check {box(err.Error())}

@@ -120,13 +120,13 @@ jobs:
           Push-Location src
           try { & $go test -mod=readonly -tags=netgo -v -count=1 -timeout=3m ./cmd/gobetween-approve | Tee-Object "$reports/approve-tests.txt" }
           finally { Pop-Location }
-          $tests=@('TestGrantLifecycle','TestQueueReplayAndStaleDecision','TestScheduleAndLock','TestConfigGuards','TestAuthenticatedLoopback','TestGatewayApproveIntegration','TestNativeWindowControls','TestAuditFailureDenies','TestStartupReadiness','TestExitConfirmation','TestNativeSingleInstanceActivation','TestOccupiedPortMessage')
+          $tests=@('TestGrantLifecycle','TestQueueReplayAndStaleDecision','TestScheduleAndLock','TestConfigGuards','TestAuthenticatedLoopback','TestGatewayApproveIntegration','TestNativeWindowControls','TestAuditFailureDenies','TestStartupReadiness','TestExitConfirmation','TestNativeSingleInstanceActivation','TestOccupiedPortMessage','TestWTSStateGuard','TestGrantCreationAudit','TestFreshSessionGuard')
           foreach ($test in $tests) {
             $hits=@(Select-String -Path "$reports/approve-tests.txt" -Pattern "^--- PASS: $test ")
             if ($hits.Count -ne 1) { throw "Missing exact test pass $test" }
           }
           if (!(Select-String -Path "$reports/approve-tests.txt" -SimpleMatch "packaged EXE: duplicate activation and --version/--check-config bypass PASS")) { throw "Packaged executable activation not demonstrated" }
-          "Server prior legacy:16/16, ASK runtime:4/4 (unchanged); Approve:12/12 (actual gateway, hidden Win32, packaged EXE duplicate activation)" | Tee-Object "$reports/test-summary.txt"
+          "Server prior legacy:16/16, ASK runtime:4/4 (unchanged); Approve:15/15 (actual gateway, hidden Win32, packaged EXE duplicate activation, grant consent audit, fresh WTS guard)" | Tee-Object "$reports/test-summary.txt"
       - name: Verify PE target, embedded source, static imports and executable entry points
         run: |
           $ErrorActionPreference='Stop'
@@ -209,7 +209,7 @@ jobs:
           reports=Path(os.environ["LAB_REPORTS"])
           cases=[
               ("server-version",[str(pkg/"gobetween.exe"),"--version"],0,"0.8.2"),
-              ("approve-version",[str(pkg/"gobetween-approve.exe"),"--version"],0,"Gobetween Approve v1.1 ("+os.environ["GITHUB_SHA"]+")"),
+              ("approve-version",[str(pkg/"gobetween-approve.exe"),"--version"],0,"Gobetween Approve v1.2 ("+os.environ["GITHUB_SHA"]+")"),
               ("approve-check",[str(pkg/"gobetween-approve.exe"),"--check-config","--config",str(check/"approve.json")],0,"configuration and key valid"),
               ("approve-invalid",[str(pkg/"gobetween-approve.exe"),"--check-config","--config",str(check/"missing.json")],1,"cannot open config"),
           ]
@@ -232,7 +232,7 @@ jobs:
           $hash1=(Get-FileHash "$pkg/gobetween.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
           $hash2=(Get-FileHash "$pkg/gobetween-approve.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
           @("$hash1  gobetween.exe","$hash2  gobetween-approve.exe") | Set-Content "$pkg/SHA256SUMS.txt"
-          @("LAB ONLY - NOT FOR PRODUCTION","Gobetween Approve v1.1, HMAC protocol v1","source=$env:GITHUB_SHA","Go Legacy 1.27.5 amd64 v1 CGO=0, SDK NOT_QUALIFIED artifact 18171692250","Physical NT6.1/XP, visible tray, actual WTS lock/unlock, production NOT TESTED","Hidden Win32 controls, simulated lock/startup readiness, actual packaged duplicate activation tested on Windows Server 2022; actual TCP integration on loopback.") | Set-Content "$pkg/LAB-INFO.txt"
+          @("LAB ONLY - NOT FOR PRODUCTION","Gobetween Approve v1.2, HMAC protocol v1","source=$env:GITHUB_SHA","Go Legacy 1.27.5 amd64 v1 CGO=0, SDK NOT_QUALIFIED artifact 18171692250","Physical NT6.1/XP, visible tray, actual WTS lock/unlock, production NOT TESTED","Hidden Win32 controls, simulated lock/startup readiness, actual packaged duplicate activation, WTS query decoding and synthetic disconnect/lock guards tested on Windows Server 2022; actual TCP integration on loopback.") | Set-Content "$pkg/LAB-INFO.txt"
           $zip=Join-Path $work "gobetween-approve-windows-amd64-NT61-LAB-$($env:GITHUB_SHA.Substring(0,12)).zip"
           Compress-Archive -Path "$pkg/*" -DestinationPath $zip
           $env:LAB_ZIP=$zip

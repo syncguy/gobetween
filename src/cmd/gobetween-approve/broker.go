@@ -124,6 +124,9 @@ type grant struct { until, wallUntil time.Time }
 type broker struct {
 	mu sync.Mutex
 	now func() time.Time
+	// Set once, before the production listener starts. Tests inject an independent
+	// session observation; nil is used only by non-Windows policy fixtures.
+	sessionReady func() bool
 	log *log.Logger
 	hours workHours
 	limit int
@@ -157,11 +160,24 @@ func (b *broker) availableSet(yes bool) {
 	b.available=yes
 	if !yes { b.dropLocked("unavailable/locked") }
 }
+// A fresh worker-side observation can only TAKE AWAY authority. Positive
+// observations never restore availability, arm ASK, or recover revoked grants.
+func (b *broker) sessionOKLocked() bool {
+	if b.sessionReady==nil || b.sessionReady(){ return true }
+	if b.available || b.armed || len(b.grants)!=0 || len(b.queue)!=0 {
+		b.available=false
+		b.dropLocked("session not active or Default desktop unavailable")
+	}
+	return false
+}
 func (b *broker) arm() bool {
 	b.mu.Lock(); defer b.mu.Unlock()
-	now:=b.now()
-	if !b.available || !b.hours.allows(now) { return false }
+	if !b.available || !b.sessionOKLocked() || !b.hours.allows(b.now()) { return false }
 	if b.event("armed")!=nil { b.dropLocked("audit unavailable");return false }
+	// Audit I/O may have delayed the first observation.
+	if !b.sessionOKLocked() {return false}
+	now:=b.now()
+	if !b.hours.allows(now) {b.dropLocked("outside work hours");return false}
 	b.armed=true; b.armedYear=now.Year(); b.armedDay=now.YearDay()
 	return true
 }
@@ -218,7 +234,9 @@ func (b *broker) submit(r approval.Request,deadline time.Time) *ticket {
 	if _,ok:=b.seen[r.ID];ok { return immediate(false,"replay") }
 	if len(b.seen)>=maxReplayEntries { return immediate(false,"replay cache full") }
 	b.seen[r.ID]=now.Round(0).Add(10*time.Minute)
-	if !b.activeLocked(now) { return immediate(false,"paused or unavailable") }
+	if !b.activeLocked(now) || !b.sessionOKLocked() { return immediate(false,"paused or unavailable") }
+	now=b.now();b.sweepLocked(now)
+	if !b.activeLocked(now) || !now.Before(deadline) { return immediate(false,"expired or invalidated") }
 	if _,ok:=b.grants[scope];ok { return immediate(true,"cached grant") }
 	if len(b.queue)>=b.limit { return immediate(false,"queue full") }
 	b.queue=append(b.queue,p)
@@ -250,7 +268,9 @@ func permittedDuration(d time.Duration) bool {
 func (b *broker) resolve(id string,allow bool,duration time.Duration) bool {
 	b.mu.Lock(); defer b.mu.Unlock()
 	now:=b.now(); b.sweepLocked(now)
-	if !b.activeLocked(now) { return false }
+	if !b.activeLocked(now) || !b.sessionOKLocked() { return false }
+	now=b.now();b.sweepLocked(now)
+	if !b.activeLocked(now) {return false}
 	var p *ticket
 	for i,q:=range b.queue {
 		if q.req.ID==id { p=q; b.queue=append(b.queue[:i],b.queue[i+1:]...);break }
@@ -265,6 +285,23 @@ func (b *broker) resolve(id string,allow bool,duration time.Duration) bool {
 			}
 			until:=now.Add(duration); wall:=until.Round(0)
 			if b.hours.enabled && b.hours.cutoff(now).Before(wall) { wall=b.hours.cutoff(now) }
+			// Record the operator's actual consent before publishing authority or
+			// notifying any parallel ticket. It must exist even if the original
+			// gateway connection vanishes before reply() is called.
+			if err:=b.event("grant consent id=%q publication=%q listener=%q client=%q duration=%q selected_at=%q expires_at=%q",p.req.ID,p.scope.publication,p.scope.listener,p.scope.client,duration.String(),now.Round(0).Format(time.RFC3339Nano),wall.Format(time.RFC3339Nano));err!=nil {
+				b.dropLocked("audit unavailable creating grant")
+				p.result<-decision{false,b.epoch,"grant audit unavailable"}
+				return false
+			}
+			// Recheck after the possibly slow audit write. An extracted ticket
+			// is no longer in queue and therefore must be denied explicitly.
+			ready:=b.sessionOKLocked()
+			fresh:=b.now();b.sweepLocked(fresh)
+			if !ready || !b.activeLocked(fresh) || !fresh.Before(p.deadline) || !fresh.Before(until) || !fresh.Round(0).Before(wall){
+				p.result<-decision{false,b.epoch,"grant expired or invalidated"}
+				b.event("grant not published id=%q reason=%q",p.req.ID,"expired or invalidated")
+				return false
+			}
 			b.grants[p.scope]=grant{until,wall}
 			why="operator approved fixed "+duration.String()
 		}
@@ -281,6 +318,19 @@ func (b *broker) resolve(id string,allow bool,duration time.Duration) bool {
 	return true
 }
 
+// Empty result means the allow is still valid. WTS state and input desktop are
+// queried by the worker under the broker lock, not inferred from a UI timer.
+func (b *broker) invalidAllowLocked(p *ticket,d decision) string {
+	if !b.available || !b.armed || d.epoch!=b.epoch {return "expired or invalidated"}
+	if !b.sessionOKLocked(){return "session unavailable"}
+	now:=b.now();b.sweepLocked(now)
+	_,grantPresent:=b.grants[p.scope]
+	if !b.activeLocked(now) || !now.Before(p.deadline) || d.epoch!=b.epoch || (d.why=="cached grant" && !grantPresent){
+		return "expired or invalidated"
+	}
+	return ""
+}
+
 // Re-check immediately before signing a response. Pause/revoke/lock invalidate
 // decisions even if selected but not yet delivered. A bounded write under mutex
 // gives those operations a well-defined ordering against a signed allow.
@@ -288,10 +338,7 @@ func (b *broker) reply(c net.Conn,key approval.Key,p *ticket,d decision) error {
 	b.mu.Lock(); defer b.mu.Unlock()
 	now:=b.now()
 	b.sweepLocked(now)
-	_,grantPresent:=b.grants[p.scope]
-	if !b.activeLocked(now) || !now.Before(p.deadline) || d.epoch!=b.epoch || (d.why=="cached grant" && !grantPresent) {
-		d.allow=false;d.why="expired or invalidated"
-	}
+	if d.allow {if why:=b.invalidAllowLocked(p,d);why!="" {d.allow=false;d.why=why}}
 	resp:=approval.Response{Version:approval.Version,ID:p.req.ID,Decision:"deny"}
 	if d.allow { resp.Decision="allow" }
 	// Record the intent before issuing an allow. A failed audit write cannot
@@ -302,7 +349,25 @@ func (b *broker) reply(c net.Conn,key approval.Key,p *ticket,d decision) error {
 	}
 	until:=now.Add(250*time.Millisecond)
 	if p.deadline.Before(until) { until=p.deadline }
+	if d.allow {
+		// The socket itself must not extend past the work-hours or grant cutoff
+		// even if a fresh local session query stalls.
+		if b.hours.enabled && b.hours.cutoff(now).Before(until){until=b.hours.cutoff(now)}
+		if g,ok:=b.grants[p.scope];ok && d.why=="cached grant" {
+			if g.until.Before(until){until=g.until}
+			if g.wallUntil.Before(until){until=g.wallUntil}
+		}
+	}
 	if err:=c.SetWriteDeadline(until);err!=nil { return err }
+	if d.allow {
+		// No audit write or UI notification dependency between this successful
+		// fresh check and signing. If the earlier intent became invalid, only
+		// a deny may be emitted.
+		if why:=b.invalidAllowLocked(p,d);why!="" {
+			d.allow=false;d.why=why;resp.Decision="deny"
+			if err:=b.event("intent revised decision=deny reason=%q id=%q",why,p.req.ID);err!=nil {b.dropLocked("audit unavailable")}
+		}
+	}
 	err:=approval.WriteResponse(c,key,resp)
 	if auditErr:=b.event("delivery decision=%s reason=%q id=%q publication=%q listener=%q client=%q delivered=%t",resp.Decision,d.why,p.req.ID,p.scope.publication,p.scope.listener,p.scope.client,err==nil);auditErr!=nil {
 		b.dropLocked("audit unavailable after delivery")

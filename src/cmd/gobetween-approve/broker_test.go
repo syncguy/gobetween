@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"fmt"
@@ -303,4 +304,152 @@ func TestAuditFailureDenies(t *testing.T) {
 	if e:=<-result;!errors.Is(e,approval.ErrDenied){t.Fatal("expected signed deny on audit failure",e)}
 	armed,_,grants,queued,_:=b.state()
 	if armed||grants!=0||queued!=0{t.Fatal("audit failure retained authority")}
+}
+
+
+type auditHookWriter struct{
+	buf bytes.Buffer
+	hook func(string)error
+}
+func(w *auditHookWriter)Write(p []byte)(int,error){
+	if w.hook!=nil {if err:=w.hook(string(p));err!=nil{return 0,err}}
+	return w.buf.Write(p)
+}
+
+func TestGrantCreationAudit(t *testing.T){
+	// A future Monday, 30 seconds before work cutoff. Use the fake clock to
+	// ensure the logged expiry is the effective work cutoff, not five minutes.
+	day:=time.Now().UTC().AddDate(0,0,7)
+	for day.Weekday()!=time.Monday{day=day.AddDate(0,0,1)}
+	now:=time.Date(day.Year(),day.Month(),day.Day(),17,59,30,0,time.UTC)
+	hours:=workHours{start:9*60,end:18*60,enabled:true}
+	w:=&auditHookWriter{};b:=newBroker(4,hours,log.New(w,"",0))
+	b.now=func()time.Time{return now};b.availableSet(true);if !b.arm(){t.Fatal("arm")}
+	origin:=b.submit(sampleRequest(1,"north","127.0.0.1:1234","192.0.2.10:1111"),now.Add(time.Minute))
+	parallel:=b.submit(sampleRequest(2,"north","127.0.0.1:1234","192.0.2.10:2222"),now.Add(time.Minute))
+	other:=b.submit(sampleRequest(3,"south","127.0.0.1:1234","192.0.2.10:3333"),now.Add(time.Minute))
+	const prefix="grant consent"
+	seenConsent:=false
+	w.hook=func(line string)error{
+		if strings.Contains(line,prefix){
+			// Logger is invoked under broker mutex. Verify the original grant
+			// and parallel decisions do not exist BEFORE the successful write.
+			if _,ok:=b.grants[origin.scope];ok{t.Fatal("grant published before audit")}
+			if len(origin.result)!=0||len(parallel.result)!=0{t.Fatal("decision published before audit")}
+			for _,field:=range []string{fmt.Sprintf("id=%q",origin.req.ID),"publication=\"north\"","listener=\"127.0.0.1:1234\"","client=\"192.0.2.10\"","duration=\"5m0s\"",fmt.Sprintf("selected_at=%q",now.Format(time.RFC3339Nano)),fmt.Sprintf("expires_at=%q",hours.cutoff(now).Format(time.RFC3339Nano))}{
+				if !strings.Contains(line,field){t.Fatalf("missing audit field %q in %q",field,line)}
+			}
+			seenConsent=true
+		}
+		return nil
+	}
+	if !b.resolve(origin.req.ID,true,5*time.Minute)||!seenConsent{t.Fatal("missing grant consent")}
+	// Model the gateway closing the original connection after operator consent:
+	// handle returns through cancel(), without ever calling reply() for origin.
+	b.cancel(origin)
+	take(t,origin,true)
+	assertPending(t,other)
+	d:=<-parallel.result;if !d.allow||d.why!="cached grant"{t.Fatal("parallel cached decision",d)}
+	server,client:=net.Pipe();defer server.Close();defer client.Close()
+	k:=testKey();done:=make(chan error,1)
+	go func(){done<-b.reply(server,k,parallel,d)}()
+	_ = client.SetReadDeadline(time.Now().Add(2*time.Second))
+	resp,e:=approval.ReadResponse(client,k);if e!=nil||resp.Decision!="allow"||resp.ID!=parallel.req.ID{t.Fatal("parallel cached response",resp,e)}
+	if e:=<-done;e!=nil{t.Fatal(e)}
+	lines:=w.buf.String()
+	consentAt:=strings.Index(lines,"grant consent id="+fmt.Sprintf("%q",origin.req.ID))
+	parallelAt:=strings.Index(lines,"intent decision=allow reason=\"cached grant\" id="+fmt.Sprintf("%q",parallel.req.ID))
+	if consentAt<0||parallelAt<=consentAt||strings.Contains(lines,"intent decision=allow reason=\"operator approved fixed"){
+		t.Fatal("disconnected origin is not independently auditable",lines)
+	}
+	t.Log("disconnected origin: grant consent before parallel allow, effective work cutoff recorded PASS")
+
+	// A separate broker holds an existing grant. Failure to log a NEW consent
+	// must deny the extracted ticket and all pending, clear the old grant and pause.
+	fw:=&auditHookWriter{};failed:=newBroker(4,workHours{},log.New(fw,"",0))
+	failed.availableSet(true);failed.arm()
+	submit:=func(n int,pub,remote string)*ticket{
+		return failed.submit(sampleRequest(n,pub,"127.0.0.1:1234",remote),time.Now().Add(time.Minute))
+	}
+	old:=submit(10,"old","192.0.2.10:1000")
+	if !failed.resolve(old.req.ID,true,5*time.Minute){t.Fatal("old grant")};take(t,old,true)
+	p:=submit(11,"north","192.0.2.10:1111")
+	q:=submit(12,"north","192.0.2.10:2222")
+	r:=submit(13,"south","192.0.2.10:3333")
+	fw.hook=func(line string)error{if strings.Contains(line,prefix){return errors.New("simulated grant-creation audit failure")};return nil}
+	if failed.resolve(p.req.ID,true,5*time.Minute){t.Fatal("grant audit failure reported success")}
+	take(t,p,false);take(t,q,false);take(t,r,false)
+	armed,_,grants,queued,_:=failed.state()
+	if armed||grants!=0||queued!=0{t.Fatal("grant audit failure retained authority")}
+	retry:=submit(14,"old","192.0.2.10:4444");take(t,retry,false)
+	t.Log("grant-creation audit failure: removed ticket and queue denied, existing grant cleared, paused PASS")
+}
+
+func TestFreshSessionGuard(t *testing.T){
+	// Use real authenticated TCP, with injected independent session observations.
+	// The UI never processes a WTS/timer event in these cases.
+	for _,loss:=range []string{"disconnected session","locked desktop"}{
+		t.Run(loss,func(t *testing.T){
+			var connected,desktop atomic.Bool;connected.Store(true);desktop.Store(true)
+			b:=newBroker(3,workHours{},nil)
+			b.sessionReady=func()bool{return connected.Load()&&desktop.Load()}
+			b.availableSet(true);if !b.arm(){t.Fatal("arm")}
+			k:=testKey()
+			l,e:=net.Listen("tcp","127.0.0.1:0");if e!=nil{t.Fatal(e)}
+			s:=startListener(l,netip.MustParseAddr("127.0.0.1"),k,b);defer s.Close()
+			c,e:=approval.NewClient(l.Addr().String(),k,3*time.Second,3);if e!=nil{t.Fatal(e)}
+			call:=func(pub,remote string)<-chan error{
+				ch:=make(chan error,1);go func(){_,e:=c.Authorize(context.Background(),pub,"127.0.0.1:4444",remote);ch<-e}();return ch
+			}
+			first:=call("north","192.0.2.10:1111");p:=waitPending(t,b)
+			if !b.resolve(p.req.ID,true,5*time.Minute){t.Fatal("grant")}
+			if e:=<-first;e!=nil{t.Fatal(e)}
+			waiting:=call("south","192.0.2.10:3333");waitPending(t,b)
+			if loss=="disconnected session"{connected.Store(false)}else{desktop.Store(false)}
+			// No availableSet/refresh/tick between the simulated state loss and
+			// the incoming same-scope request. Cached authority must be blocked.
+			if e:=<-call("north","192.0.2.10:2222");!errors.Is(e,approval.ErrDenied){t.Fatal("stale UI allowed cached request",e)}
+			if e:=<-waiting;!errors.Is(e,approval.ErrDenied){t.Fatal("session loss left pending request",e)}
+			armed,available,grants,queued,_:=b.state()
+			if armed||available||grants!=0||queued!=0{t.Fatal("session loss retained authority")}
+			connected.Store(true);desktop.Store(true);b.availableSet(true) // later UI reconnect/unlock
+			if e:=<-call("north","192.0.2.10:4444");!errors.Is(e,approval.ErrDenied){t.Fatal("reconnect restored grant/arm",e)}
+		})
+	}
+	// A session may change DURING audit I/O after the initial response check.
+	// Both an ordinary operator allow and a cached allow must then be revised
+	// to signed deny, without waiting for a UI notification.
+	for _,cached:=range []bool{false,true}{
+		t.Run(fmt.Sprintf("session loss during intent cached=%t",cached),func(t *testing.T){
+			var ready,breakOnIntent atomic.Bool;ready.Store(true)
+			w:=&auditHookWriter{hook:func(line string)error{
+				if breakOnIntent.Load()&&strings.Contains(line,"intent decision=allow"){ready.Store(false)}
+				return nil
+			}}
+			b:=newBroker(3,workHours{},log.New(w,"",0));b.sessionReady=ready.Load
+			b.availableSet(true);if !b.arm(){t.Fatal("arm")}
+			k:=testKey();l,e:=net.Listen("tcp","127.0.0.1:0");if e!=nil{t.Fatal(e)}
+			s:=startListener(l,netip.MustParseAddr("127.0.0.1"),k,b);defer s.Close()
+			c,e:=approval.NewClient(l.Addr().String(),k,3*time.Second,2);if e!=nil{t.Fatal(e)}
+			call:=func(remote string)<-chan error{
+				ch:=make(chan error,1);go func(){_,e:=c.Authorize(context.Background(),"north","127.0.0.1:4444",remote);ch<-e}();return ch
+			}
+			var result <-chan error
+			if cached{
+				first:=call("192.0.2.10:1111");p:=waitPending(t,b)
+				b.resolve(p.req.ID,true,5*time.Minute);if e:=<-first;e!=nil{t.Fatal(e)}
+				b.state() // synchronize completion of delivery logging
+				breakOnIntent.Store(true);result=call("192.0.2.10:2222")
+			}else{
+				result=call("192.0.2.10:1111");p:=waitPending(t,b)
+				breakOnIntent.Store(true);b.resolve(p.req.ID,true,0)
+			}
+			if e:=<-result;!errors.Is(e,approval.ErrDenied){t.Fatal("session changed during audit but allow escaped",e)}
+			armed,available,grants,queued,_:=b.state()
+			if armed||available||grants!=0||queued!=0{t.Fatal("late session loss retained authority")}
+			lines:=w.buf.String()
+			if !strings.Contains(lines,"intent revised decision=deny reason=\"session unavailable\"")||!strings.Contains(lines,"delivery decision=deny reason=\"session unavailable\""){t.Fatal("late deny not auditable",lines)}
+		})
+	}
+	t.Log("fresh cached/regular guard, no UI event, audit-window session loss, deny/revoke/pause PASS")
 }
