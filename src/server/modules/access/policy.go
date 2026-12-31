@@ -95,3 +95,24 @@ func (p *Policy) Decide(ip *net.IP) Decision {
 func (p *Policy) HasAsk() bool {
 	return p!=nil && (p.global.hasAsk || (p.local!=nil && p.local.hasAsk))
 }
+
+// HasAskRule reports explicit ASK actions without changing legacy ACL parsing.
+func HasAskRule(cfg *config.AccessConfig) bool {
+	if cfg == nil { return false }
+	for _, r := range cfg.Rules {
+		if strings.HasPrefix(r, "ask ") { return true }
+	}
+	return false
+}
+
+// NewLegacyPolicy evaluates the one effective inherited/replacing ACL with ASK.
+// Legacy empty default means allow; rule ordering and targets are unchanged.
+func NewLegacyPolicy(cfg *config.AccessConfig, rejectUDPAsk bool) (*Policy, error) {
+	if cfg == nil { return nil, errors.New("missing legacy ASK configuration") }
+	local := *cfg
+	if local.Default == "" { local.Default = "allow" }
+	p, err := parseList(&local, false)
+	if err != nil { return nil, err }
+	if rejectUDPAsk && p.hasAsk { return nil, errors.New("ask is not supported in UDP local access rules") }
+	return &Policy{global: p}, nil
+}
