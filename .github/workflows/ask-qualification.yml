@@ -9,6 +9,9 @@ on:
       - 'go.sum'
       - '.github/workflows/ask-qualification.yml'
   workflow_dispatch:
+concurrency:
+  group: ask-qualification-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
