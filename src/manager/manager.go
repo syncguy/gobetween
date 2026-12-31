@@ -37,6 +37,8 @@ var defaults config.ConnectionOptions
 
 var strictAccess bool
 var approvals *approval.Client
+var approvalPool *approval.Pool
+var approvalTimeout time.Duration
 
 /* services */
 var services []core.Service
@@ -69,10 +71,7 @@ func Initialize(cfg config.Config) {
 
 	// Go through config and start servers for each server
 	for name, serverCfg := range cfg.Servers {
-		if !strictAccess && serverCfg.Access == nil && cfg.Defaults.Access != nil {
-			serverCfg.Access = cfg.Defaults.Access
-		}
-		err := Create(name, serverCfg)
+		err := create(name, serverCfg, true)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -84,48 +83,66 @@ func Initialize(cfg config.Config) {
 	log.Info("Initialized")
 }
 
-// initApproval is called before any publication is started. It never puts the
-// shared secret in the public server configuration or API.
+// initApproval is called before publications start. Approval settings are
+// independent of ACL inheritance; every endpoint shares one bounded pool.
 func initApproval(cfg config.Config) error {
 	strictAccess = false
 	approvals = nil
 	switch cfg.Defaults.AccessMode {
 	case "", "legacy":
-		if cfg.Approval != nil || cfg.Defaults.ApprovalTimeout != "" || cfg.Defaults.MaxPendingApprovals != nil {
-			return errors.New("approval requires defaults.access_mode = strict")
+		if access.HasAskRule(cfg.Defaults.Access) {
+			if _, err := access.NewLegacyPolicy(cfg.Defaults.Access, false); err != nil { return err }
 		}
-		if cfg.Defaults.Access != nil {
-			for _, r := range cfg.Defaults.Access.Rules {
-				if strings.HasPrefix(r, "ask ") {
-					return errors.New("ask requires defaults.access_mode = strict")
-				}
-			}
-		}
-		return nil
 	case "strict":
 		strictAccess = true
+		if _, err := access.NewPolicy(cfg.Defaults.Access, nil, false); err != nil { return err }
 	default:
 		return errors.New("invalid defaults.access_mode")
 	}
-	p, err := access.NewPolicy(cfg.Defaults.Access, nil, false)
-	if err != nil { return err }
-	if cfg.Approval == nil {
-		if p.HasAsk() || cfg.Defaults.ApprovalTimeout != "" || cfg.Defaults.MaxPendingApprovals != nil {
-			return errors.New("strict ask or approval limits require an approval endpoint")
-		}
-		return nil
-	}
-	timeout := 30 * time.Second
-	if cfg.Defaults.ApprovalTimeout != "" {
-		timeout, err = time.ParseDuration(cfg.Defaults.ApprovalTimeout)
-		if err != nil { return errors.New("invalid approval_timeout") }
-	}
+
+	approvalTimeout = 30 * time.Second
 	limit := 3
-	if cfg.Defaults.MaxPendingApprovals != nil { limit = *cfg.Defaults.MaxPendingApprovals }
-	key, err := approval.ReadKey(cfg.Approval.SecretFile)
+	if a := cfg.Defaults.Approval; a != nil {
+		if a.Timeout != "" {
+			d, err := time.ParseDuration(a.Timeout)
+			if err != nil || !approval.ValidTimeout(d) { return errors.New("invalid defaults.approval.timeout") }
+			approvalTimeout = d
+		}
+		if a.MaxPending != nil { limit = *a.MaxPending }
+	}
+	var err error
+	approvalPool, err = approval.NewPool(limit)
 	if err != nil { return err }
-	approvals, err = approval.NewClient(cfg.Approval.Address, key, timeout, limit)
+	approvals, err = endpoint(cfg.Defaults.Approval, approvalTimeout)
 	return err
+}
+
+func endpoint(a *config.ApprovalConfig, timeout time.Duration) (*approval.Client, error) {
+	if a == nil || (a.Address == "" && a.SecretFile == "") { return nil, nil }
+	if a.Address == "" || a.SecretFile == "" { return nil, errors.New("approval address and secret_file must be specified together") }
+	key, err := approval.ReadKey(a.SecretFile)
+	if err != nil { return nil, err }
+	return approval.NewClientWithPool(a.Address, key, timeout, approvalPool)
+}
+
+func resolveApprover(local *config.ApprovalConfig, fromFile bool) (*approval.Client, error) {
+	if local == nil { return approvals, nil }
+	// Dynamic API clients cannot make the service read an arbitrary local key
+	// file or dial a new approval endpoint. Static config is operator-controlled.
+	if !fromFile { return nil, errors.New("publication approval override is only allowed in a configuration file") }
+	if local.MaxPending != nil { return nil, errors.New("approval.max_pending is global-only") }
+	a := *local
+	timeout := approvalTimeout
+	if a.Timeout != "" {
+		d, err := time.ParseDuration(a.Timeout)
+		if err != nil || !approval.ValidTimeout(d) { return nil, errors.New("invalid publication approval.timeout") }
+		timeout = d
+	}
+	if a.Address == "" && a.SecretFile == "" && defaults.Approval != nil {
+		a.Address = defaults.Approval.Address
+		a.SecretFile = defaults.Approval.SecretFile
+	}
+	return endpoint(&a, timeout)
 }
 
 func initDefaults() {
@@ -237,6 +254,10 @@ func Get(name string) interface{} {
  * Create new server and launch it
  */
 func Create(name string, cfg config.Server) error {
+	return create(name, cfg, false)
+}
+
+func create(name string, cfg config.Server, fromFile bool) error {
 
 	servers.Lock()
 	defer servers.Unlock()
@@ -245,8 +266,19 @@ func Create(name string, cfg config.Server) error {
 		return errors.New("Server with this name already exists: " + name)
 	}
 
-	if cfg.AccessMode != "" || cfg.ApprovalTimeout != "" || cfg.MaxPendingApprovals != nil {
-		return errors.New("access_mode and approval limits are global-only")
+	if cfg.AccessMode != "" {
+		return errors.New("access_mode is global-only")
+	}
+	explicitLocal := cfg.Access != nil
+	globalAsk := access.HasAskRule(defaults.Access)
+	// Never silently override a newly introduced global ASK with a local ACL
+	// using an implicit legacy mode. Existing configurations without ASK retain
+	// their original behaviour; explicit legacy allows replacement as before.
+	if !strictAccess && defaults.AccessMode == "" && globalAsk && explicitLocal {
+		return errors.New("global ask with local access requires explicit defaults.access_mode")
+	}
+	if !strictAccess && !explicitLocal && (fromFile || globalAsk) && defaults.Access != nil {
+		cfg.Access = defaults.Access
 	}
 	c, err := prepareConfig(name, cfg, defaults)
 	if err != nil {
@@ -256,12 +288,16 @@ func Create(name string, cfg config.Server) error {
 	var policy *access.Policy
 	if strictAccess {
 		policy, err = access.NewPolicy(defaults.Access, c.Access, c.Protocol == "udp")
-		if err != nil { return err }
-		if policy.HasAsk() && approvals == nil {
-			return errors.New("ask requires a configured global approval endpoint")
-		}
+	} else if access.HasAskRule(c.Access) {
+		policy, err = access.NewLegacyPolicy(c.Access, c.Protocol == "udp" && explicitLocal)
 	}
-	server, err := server.NewWithAccess(name, c, policy, approvals)
+	if err != nil { return err }
+	approver, err := resolveApprover(c.Approval, fromFile)
+	if err != nil { return err }
+	if c.Protocol != "udp" && policy != nil && policy.HasAsk() && approver == nil {
+		return errors.New("ask requires an approval endpoint for this publication")
+	}
+	server, err := server.NewWithAccess(name, c, policy, approver)
 
 	if err != nil {
 		return err
