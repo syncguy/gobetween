@@ -15,7 +15,6 @@ type Config struct {
 	Api      ApiConfig         `toml:"api" json:"api"`
 	Metrics  MetricsConfig     `toml:"metrics" json:"metrics"`
 	Defaults ConnectionOptions `toml:"defaults" json:"defaults"`
-	Approval *ApprovalConfig  `toml:"approval" json:"approval,omitempty"`
 	Acme     *AcmeConfig       `toml:"acme" json:"acme"`
 	Profiler *ProfilerConfig   `toml:"profiler" json:"profiler"`
 	Servers  map[string]Server `toml:"servers" json:"servers"`
@@ -76,17 +75,19 @@ type ConnectionOptions struct {
 
 	Access *AccessConfig `toml:"access" json:"access"`
 
-	// Process-wide access and approval options. Per-server overrides are invalid.
+	// Access mode is global; approval endpoint may be overridden by a static publication.
 	AccessMode string `toml:"access_mode" json:"access_mode,omitempty"`
-	ApprovalTimeout string `toml:"approval_timeout" json:"approval_timeout,omitempty"`
-	MaxPendingApprovals *int `toml:"max_pending_approvals" json:"max_pending_approvals,omitempty"`
+	Approval *ApprovalConfig `toml:"approval" json:"approval,omitempty"`
 }
 
 // ApprovalConfig specifies one trusted operator endpoint and a local key file.
 // Only the path is serialized; the shared secret itself is never configuration data.
 type ApprovalConfig struct {
-	Address string `toml:"address" json:"address"`
-	SecretFile string `toml:"secret_file" json:"secret_file"`
+	Address string `toml:"address" json:"address,omitempty"`
+	SecretFile string `toml:"secret_file" json:"secret_file,omitempty"`
+	Timeout string `toml:"timeout" json:"timeout,omitempty"`
+	// Only defaults.approval may set the process-wide pending limit.
+	MaxPending *int `toml:"max_pending" json:"max_pending,omitempty"`
 }
 
 /**
