@@ -7,7 +7,9 @@ package tcp
  */
 
 import (
+	"context"
 	"crypto/tls"
+	"errors"
 	"net"
 	"time"
 
@@ -18,6 +20,7 @@ import (
 	"github.com/yyyar/gobetween/healthcheck"
 	"github.com/yyyar/gobetween/logging"
 	"github.com/yyyar/gobetween/server/modules/access"
+	"github.com/yyyar/gobetween/server/modules/approval"
 	"github.com/yyyar/gobetween/server/scheduler"
 	"github.com/yyyar/gobetween/stats"
 	"github.com/yyyar/gobetween/utils"
@@ -30,6 +33,11 @@ import (
  * Server listens for client connections and
  * proxies it to backends
  */
+type admission struct {
+	ctx *core.TcpContext
+	deadline time.Time
+}
+
 type Server struct {
 
 	/* Server friendly name */
@@ -53,7 +61,7 @@ type Server struct {
 	/* ----- channels ----- */
 
 	/* Channel for new connections */
-	connect chan (*core.TcpContext)
+	connect chan admission
 
 	/* Channel for dropping connections or connectons to drop */
 	disconnect chan (net.Conn)
@@ -74,12 +82,21 @@ type Server struct {
 
 	/* Access module checks if client is allowed to connect */
 	access *access.Access
+	policy *access.Policy
+	approver *approval.Client
+	admissionCtx context.Context
+	admissionCancel context.CancelFunc
 }
 
 /**
  * Creates new server instance
  */
 func New(name string, cfg config.Server) (*Server, error) {
+	return NewWithAccess(name, cfg, nil, nil)
+}
+
+func NewWithAccess(name string, cfg config.Server, policy *access.Policy, approver *approval.Client) (*Server, error) {
+	if policy != nil && policy.HasAsk() && approver == nil { return nil, errors.New("missing approval endpoint") }
 
 	log := logging.For("server")
 
@@ -92,7 +109,7 @@ func New(name string, cfg config.Server) (*Server, error) {
 		cfg:          cfg,
 		stop:         make(chan bool),
 		disconnect:   make(chan net.Conn),
-		connect:      make(chan *core.TcpContext),
+		connect:      make(chan admission),
 		clients:      make(map[string]net.Conn),
 		statsHandler: statsHandler,
 		scheduler: scheduler.Scheduler{
@@ -103,8 +120,12 @@ func New(name string, cfg config.Server) (*Server, error) {
 		},
 	}
 
-	/* Add access if needed */
-	if cfg.Access != nil {
+	server.policy = policy
+	server.approver = approver
+	if policy != nil { server.admissionCtx, server.admissionCancel = context.WithCancel(context.Background()) }
+
+	/* Add legacy access if needed */
+	if policy == nil && cfg.Access != nil {
 		server.access, err = access.NewAccess(cfg.Access)
 		if err != nil {
 			return nil, err
@@ -148,10 +169,15 @@ func (this *Server) Start() error {
 			case client := <-this.disconnect:
 				this.HandleClientDisconnect(client)
 
-			case ctx := <-this.connect:
-				this.HandleClientConnect(ctx)
+			case next := <-this.connect:
+				if this.policy != nil && (this.admissionCtx.Err() != nil || (!next.deadline.IsZero() && !time.Now().Before(next.deadline))) {
+					_ = next.ctx.Conn.Close()
+					continue
+				}
+				this.HandleClientConnect(next.ctx)
 
 			case <-this.stop:
+				if this.admissionCancel != nil { this.admissionCancel() }
 				this.scheduler.Stop()
 				this.statsHandler.Stop()
 				if this.listener != nil {
@@ -196,6 +222,7 @@ func (this *Server) HandleClientDisconnect(client net.Conn) {
 func (this *Server) HandleClientConnect(ctx *core.TcpContext) {
 	client := ctx.Conn
 	log := logging.For("server")
+	if this.policy != nil && this.admissionCtx.Err() != nil { _ = client.Close(); return }
 
 	if *this.cfg.MaxConnections != 0 && len(this.clients) >= *this.cfg.MaxConnections {
 		log.Warn("Too many connections to ", this.cfg.Bind)
@@ -219,6 +246,8 @@ func (this *Server) Stop() {
 	log := logging.For("server.Listen")
 	log.Info("Stopping ", this.name)
 
+	// Cancel waiting approvals before the scheduler begins stopping.
+	if this.admissionCancel != nil { this.admissionCancel() }
 	this.stop <- true
 }
 
@@ -245,9 +274,47 @@ func (this *Server) wrap(conn net.Conn, sniEnabled bool) {
 		conn = tls.Server(conn, this.tlsConfig)
 	}
 
-	this.connect <- &core.TcpContext{
-		hostname,
-		conn,
+	next := admission{ctx: &core.TcpContext{hostname, conn}}
+	if this.policy == nil {
+		this.connect <- next
+		return
+	}
+
+	// Strict admission runs prior to registration in clients / max_connections.
+	// It never reads stream payload or opens a backend connection.
+	if this.admissionCtx.Err() != nil { _ = conn.Close(); return }
+	addr, ok := conn.RemoteAddr().(*net.TCPAddr)
+	if !ok { _ = conn.Close(); return }
+	switch this.policy.Decide(&addr.IP) {
+	case access.Allow:
+	case access.Ask:
+		log.Info("Approval requested for ", this.name, " from ", addr)
+		deadline, err := this.approver.Authorize(this.admissionCtx, this.name, conn.LocalAddr().String(), addr.String())
+		if err != nil {
+			log.Info("Approval not granted for ", this.name, " from ", addr, ": ", err)
+			_ = conn.Close()
+			return
+		}
+		next.deadline = deadline
+		log.Info("Approval granted for ", this.name, " from ", addr)
+	default:
+		_ = conn.Close()
+		return
+	}
+	var expires <-chan time.Time
+	if !next.deadline.IsZero() {
+		if !time.Now().Before(next.deadline) { _ = conn.Close(); return }
+		timer := time.NewTimer(time.Until(next.deadline))
+		defer timer.Stop()
+		expires = timer.C
+	}
+	select {
+	case <-this.admissionCtx.Done():
+		_ = conn.Close()
+	case <-expires:
+		_ = conn.Close()
+	case this.connect <- next:
+		// The receiving loop revalidates expiry/cancellation and active limits.
 	}
 
 }
@@ -292,7 +359,9 @@ func (this *Server) handle(ctx *core.TcpContext) {
 	clientConn := ctx.Conn
 	log := logging.For("server.handle [" + this.cfg.Bind + "]")
 
-	/* Check access if needed */
+	if this.policy != nil && this.admissionCtx.Err() != nil { return }
+
+	/* Check legacy access if needed. Strict admission already happened in wrap. */
 	if this.access != nil {
 		if !this.access.Allows(&clientConn.RemoteAddr().(*net.TCPAddr).IP) {
 			log.Debug("Client disallowed to connect ", clientConn.RemoteAddr())
@@ -312,6 +381,7 @@ func (this *Server) handle(ctx *core.TcpContext) {
 	}
 
 	/* Connect to backend */
+	if this.policy != nil && this.admissionCtx.Err() != nil { return }
 	var backendConn net.Conn
 
 	if this.cfg.BackendsTls != nil {
