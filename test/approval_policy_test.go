@@ -63,3 +63,13 @@ func TestApprovalWire(t *testing.T) {
 	if _,err:=approval.ReadKey(path);err==nil {t.Fatal("zero key accepted")}
 	if _,err:=approval.ReadKey(path+".missing");err==nil {t.Fatal("missing key accepted")}
 }
+
+func TestLegacyAskPolicy(t *testing.T) {
+	ip:=net.ParseIP("192.0.2.10")
+	other:=net.ParseIP("198.51.100.1")
+	cfg:=&config.AccessConfig{Rules:[]string{"ask 192.0.2.10","deny 192.0.2.10"}}
+	p,err:=access.NewLegacyPolicy(cfg,false)
+	if err!=nil||p.Decide(&ip)!=access.Ask||p.Decide(&other)!=access.Allow { t.Fatal("legacy ASK or default semantics",err) }
+	if cfg.Default!="" { t.Fatal("compiling legacy policy mutated input") }
+	if _,err:=access.NewLegacyPolicy(cfg,true);err==nil {t.Fatal("local UDP ASK accepted")}
+}
