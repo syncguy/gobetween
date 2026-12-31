@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/yyyar/gobetween/config"
+	gobconfig "github.com/yyyar/gobetween/config"
 	"github.com/yyyar/gobetween/manager"
 	"github.com/yyyar/gobetween/metrics"
 	"github.com/yyyar/gobetween/server/modules/approval"
@@ -205,16 +205,15 @@ func TestGatewayApproveIntegration(t *testing.T) {
 	s:=startListener(operator,netip.MustParseAddr("127.0.0.1"),k,b);defer s.Close()
 	keyFile:=filepath.Join(t.TempDir(),"key.hex")
 	if e:=os.WriteFile(keyFile,[]byte(hex.EncodeToString(k[:])),0600);e!=nil{t.Fatal(e)}
-	reserve:=func()string{l,e:=net.Listen("tcp","127.0.0.1:0");if e!=nil{t.Fatal(e)};a:=l.Addr().String();l.Close();return a}
-	north,south:=reserve(),reserve()
-	if north==south {south=reserve()}
+	reserve:=func()net.Listener{l,e:=net.Listen("tcp","127.0.0.1:0");if e!=nil{t.Fatal(e)};return l}
+	nl,sl:=reserve(),reserve();north,south:=nl.Addr().String(),sl.Addr().String();nl.Close();sl.Close()
 	data:=fmt.Sprintf("[defaults]\naccess_mode=\"strict\"\n[defaults.access]\ndefault=\"deny\"\nrules=[\"ask 127.0.0.1\"]\n[defaults.approval]\naddress=%q\nsecret_file=%q\ntimeout=\"4s\"\nmax_pending=3\n",operator.Addr().String(),keyFile)
 	for _,p:=range []struct{name,addr string}{{"north",north},{"south",south}}{
 		data+=fmt.Sprintf("[servers.%s]\nbind=%q\nprotocol=\"tcp\"\n[servers.%s.discovery]\nkind=\"static\"\nstatic_list=[%q]\n",p.name,p.addr,p.name,backend.Addr().String())
 	}
-	var cfg config.Config
+	var cfg gobconfig.Config
 	if e:=codec.Decode(data,&cfg,"toml");e!=nil{t.Fatal(e)}
-	metrics.Start(config.MetricsConfig{Enabled:true,Bind:"127.0.0.1:0"})
+	metrics.Start(gobconfig.MetricsConfig{Enabled:true,Bind:"127.0.0.1:0"})
 	manager.Initialize(cfg)
 	ready:=map[string]bool{};limit:=time.Now().Add(9*time.Second)
 	for time.Now().Before(limit) {
