@@ -4,6 +4,7 @@ on:
     branches: [feature/ask]
     paths:
       - 'src/**'
+      - '!src/cmd/gobetween-approve/**'
       - 'test/**'
       - 'go.mod'
       - 'go.sum'
