@@ -1,0 +1,230 @@
+name: Gobetween laboratory Windows Server 2008 R2 x64
+on:
+  push:
+    branches: [win2008r2]
+    paths: ['.github/workflows/lab-win2008r2.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+env:
+  GO_VERSION: "1.27.5"
+  GOTOOLCHAIN: local
+  GOOS: windows
+  GOARCH: amd64
+  GOAMD64: v1
+  CGO_ENABLED: "0"
+  GOENV: "off"
+  GOWORK: "off"
+  GOFLAGS: "-mod=readonly"
+jobs:
+  lab:
+    if: github.repository == 'syncguy/gobetween' && github.ref == 'refs/heads/win2008r2'
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Fetch exact cross-repository internal artifact through GitHub Actions authorization
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $work=Join-Path $env:RUNNER_TEMP 'gobetween-win2008r2-lab'
+          New-Item -ItemType Directory -Path "$work/reports" -Force | Out-Null
+          $uri='https://api.github.com/repos/syncguy/go-legacy-winxp/actions/artifacts/18171692250'
+          $headers=@{Authorization="Bearer $env:GH_TOKEN";Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'}
+          try {
+            $meta=Invoke-RestMethod -Uri $uri -Headers $headers
+            if ($meta.id -ne 18171692250 -or $meta.workflow_run.id -ne 52586120779 -or $meta.workflow_run.head_sha -cne '81a450065cee6ad23d4da4ab92b58b16456f9bf2' -or $meta.expired -or $meta.digest -cne 'sha256:89c9fa4fdd56570cd0310eec1a60327b7ec58bd6240de44d6a32df1f53f61994') { throw 'Artifact identity mismatch' }
+            $meta | ConvertTo-Json -Depth 8 | Set-Content "$work/reports/artifact-metadata.json"
+            # PowerShell strips Authorization across the GitHub storage redirect by default.
+            Invoke-WebRequest -Uri "$uri/zip" -Headers $headers -OutFile "$work/sdk-artifact.zip" -MaximumRedirection 5
+          } catch {
+            $status=$_.Exception.Response.StatusCode
+            "Cross-repository artifact access failed; HTTP status=$status; exception=$($_.Exception.GetType().Name)" | Set-Content "$work/reports/artifact-access.txt"
+            Get-Content "$work/reports/artifact-access.txt"
+            throw 'Cannot retrieve pinned internal artifact with this job token. No fallback or release is permitted.'
+          }
+          if ((Get-FileHash "$work/sdk-artifact.zip" -Algorithm SHA256).Hash -ne '89c9fa4fdd56570cd0310eec1a60327b7ec58bd6240de44d6a32df1f53f61994') { throw 'Outer artifact SHA256 mismatch' }
+          Expand-Archive "$work/sdk-artifact.zip" "$work/sdk-artifact"
+          $inner="$work/sdk-artifact/go-legacy-win7-rng-abi.windows_amd64.zip"
+          if ((Get-FileHash $inner -Algorithm SHA256).Hash -ne '1699136be6092cdceec10d5dbe9c519169e3287abf7fd43123c456b38cfe4ad9') { throw 'Inner SDK SHA256 mismatch' }
+          $id=Get-Content "$work/sdk-artifact/candidate-identity.json" -Raw | ConvertFrom-Json
+          $proof=Get-Content "$work/sdk-artifact/archive-repair.json" -Raw | ConvertFrom-Json
+          if ($id.source -cne '047f46270eae4fcb27368ec9e45466c5f1045910' -or $id.src_tree -cne '13d8d9905acc485962964bbc2d66b11a50f8d017' -or $id.status -cne 'NOT_QUALIFIED' -or $id.sdk_zip_sha256 -cne '1699136be6092cdceec10d5dbe9c519169e3287abf7fd43123c456b38cfe4ad9' -or $proof.unchanged_entries -ne 15707 -or $proof.crc -cne 'PASS') { throw 'SDK identity or repair proof mismatch' }
+          $id | ConvertTo-Json | Set-Content "$work/reports/sdk-identity.json"
+          $proof | ConvertTo-Json | Set-Content "$work/reports/sdk-repair.json"
+          & python -m zipfile -t $inner
+          if ($LASTEXITCODE -ne 0) { throw 'SDK CRC check failed' }
+          Expand-Archive $inner "$work/sdk"
+          $root=Join-Path $work 'sdk/go-legacy-win7'
+          $go=Join-Path $root 'bin/go.exe'
+          if ((Get-FileHash $go -Algorithm SHA256).Hash -ne '0da28031383aa185b98abd4c221393a50268a16a861dc70e94c96e2b07ada023' -or (Get-FileHash "$root/go.env" -Algorithm SHA256).Hash -ne '98fcab78e155e9fa0c36b18874add30724d04c2452078117c78618107ebfbc9e' -or (Get-FileHash "$root/src/internal/syscall/windows/zsyscall_windows.go" -Algorithm SHA256).Hash -ne 'c0dd3c4eafaa31ded911e39793731179b888f2a106df618cb2fe266de6a40947') { throw 'Extracted SDK files mismatch' }
+          $env:GOROOT=$root
+          Remove-Item Env:GOPROXY,Env:GOSUMDB -ErrorAction SilentlyContinue
+          $defaults=(& $go env -json GOVERSION GOROOT GOTOOLCHAIN CGO_ENABLED GOOS GOARCH GOPROXY GOSUMDB GOEXE) | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $defaults.GOVERSION -cne 'go1.27.5' -or $defaults.GOROOT -ne $root -or $defaults.GOTOOLCHAIN -cne 'local' -or $defaults.CGO_ENABLED -cne '0' -or $defaults.GOOS -cne 'windows' -or $defaults.GOARCH -cne 'amd64' -or $defaults.GOPROXY -cne 'https://proxy.golang.org,direct' -or $defaults.GOSUMDB -cne 'sum.golang.org' -or $defaults.GOEXE -cne '.exe') { throw 'Wrong extracted SDK environment' }
+          $defaults | ConvertTo-Json | Tee-Object "$work/reports/sdk-env.json"
+          "GOROOT=$root" >> $env:GITHUB_ENV
+          (Join-Path $root 'bin') >> $env:GITHUB_PATH
+      - name: Preserve source line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Test and build the unchanged Gobetween source with the pinned SDK
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          $work=Join-Path $env:RUNNER_TEMP 'gobetween-win2008r2-lab'
+          $reports=Join-Path $work 'reports'
+          $pkg=(New-Item -ItemType Directory -Path "$work/package" -Force).FullName
+          function Assert-CleanCheckout {
+            if ((git rev-parse HEAD) -cne $env:GITHUB_SHA -or (git status --porcelain --untracked-files=all)) { throw 'Checkout identity or cleanliness mismatch' }
+            $changed=@(git diff --name-only 4bf09e087380cab83d67ba842c82d5fae882f422 HEAD)
+            if ($changed.Count -ne 1 -or $changed[0] -cne '.github/workflows/lab-win2008r2.yml') { throw 'Unexpected source changes since qualified commit' }
+          }
+          Assert-CleanCheckout
+          $go=Join-Path $env:GOROOT 'bin/go.exe'
+          if ((Get-Command go.exe).Source -ne $go -or (& $go env GOAMD64) -ne 'v1') { throw 'Wrong compiler or AMD64 baseline' }
+          $version=(Get-Content VERSION -Raw).Trim()
+          if ($version -cne '0.8.2') { throw 'Unexpected VERSION' }
+          $exe=Join-Path $pkg 'gobetween.exe'
+          $flags=@('-mod=readonly','-buildvcs=true','-trimpath','-tags=netgo',"-ldflags=-s -w -X main.version=$version -X main.revision=$env:GITHUB_SHA -X main.branch=win2008r2")
+          @("source=$env:GITHUB_SHA","baseline=4bf09e087380cab83d67ba842c82d5fae882f422","sdk=NOT_QUALIFIED artifact 18171692250","run=$env:GITHUB_RUN_ID","flags=$flags") | Set-Content "$reports/build.txt"
+          & $go test -mod=readonly -tags=netgo -v -count=1 -timeout=3m ./test/... | Tee-Object "$reports/tests.txt"
+          $passed=@(Select-String -Path "$reports/tests.txt" -Pattern '^\s*--- PASS: TestLegacyDefaultsAccess/(toml|json)/[a-z_]+')
+          if ($passed.Count -ne 16 -or @($passed | ForEach-Object { ($_.Line.Trim() -split ' ')[2] } | Sort-Object -Unique).Count -ne 16) { throw 'Expected 16 distinct legacy ACL scenarios' }
+          $ready=@(Select-String -Path "$reports/tests.txt" -SimpleMatch 'backend discovery ready: one backend')
+          if ($ready.Count -ne 16) { throw 'Backend readiness count mismatch' }
+          & $go build @flags -o $exe .
+          & $go version -m $exe | Tee-Object "$reports/modules.txt"
+          Assert-CleanCheckout
+      - name: Verify EXE identity, PE, imports, and local CLI
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          $work=Join-Path $env:RUNNER_TEMP 'gobetween-win2008r2-lab'
+          $reports=Join-Path $work 'reports'
+          $exe=Join-Path $work 'package/gobetween.exe'
+          $go=Join-Path $env:GOROOT 'bin/go.exe'
+          $checker=Join-Path $work 'check-pe.go'
+          @'
+          package main
+          import (
+              "debug/buildinfo"
+              "debug/pe"
+              "fmt"
+              "log"
+              "os"
+              "slices"
+              "strings"
+          )
+          func require(ok bool, msg string, args ...any) {
+              if !ok { log.Fatalf(msg,args...) }
+          }
+          func main() {
+              b,err:=buildinfo.ReadFile(os.Args[1])
+              if err!=nil { log.Fatal(err) }
+              require(b.GoVersion=="go1.27.5", "toolchain: %s",b.GoVersion)
+              settings:=map[string]string{}
+              for _,s:=range b.Settings { settings[s.Key]=s.Value }
+              for k,want:=range map[string]string{"GOOS":"windows","GOARCH":"amd64","GOAMD64":"v1","CGO_ENABLED":"0","vcs.revision":os.Getenv("GITHUB_SHA"),"vcs.modified":"false","-tags":"netgo","-trimpath":"true"} {
+                  require(settings[k]==want, "setting %s=%q want %q",k,settings[k],want)
+              }
+              found:=false
+              for _,d:=range b.Deps {
+                  if d.Path=="github.com/eric-lindau/udpfacade" {
+                      require(d.Version=="v0.0.0-20190621043444-d8c1c27add16" && d.Replace!=nil,"wrong UDP dependency")
+                      require(d.Replace.Path=="github.com/syncguy/udpfacade" && d.Replace.Version==d.Version && d.Replace.Sum=="h1:RaldDWQhlpNxLYZTKSvt++E40BxdhZZo3MQJiC21Qqo=","wrong UDP replacement")
+                      found=true
+                  }
+              }
+              require(found,"UDP replacement absent in binary")
+              f,err:=pe.Open(os.Args[1])
+              if err!=nil { log.Fatal(err) }
+              defer f.Close()
+              h,ok:=f.OptionalHeader.(*pe.OptionalHeader64)
+              require(ok && f.Machine==pe.IMAGE_FILE_MACHINE_AMD64,"not AMD64 PE32+")
+              require(h.MajorOperatingSystemVersion==6 && h.MinorOperatingSystemVersion==1 && h.MajorSubsystemVersion==6 && h.MinorSubsystemVersion==1 && h.Subsystem==3,"unexpected PE OS/subsystem")
+              imports,err:=f.ImportedSymbols()
+              if err!=nil { log.Fatal(err) }
+              slices.Sort(imports)
+              if err:=os.WriteFile(os.Args[2],[]byte(strings.Join(imports,"\n")+"\n"),0644);err!=nil { log.Fatal(err) }
+              // Same fixed SDK's known NT6.1-tested lego static import profile.
+              require(len(imports)==50,"unexpected number of static imports: %d",len(imports))
+              for _,imp:=range imports {
+                  low:=strings.ToLower(imp)
+                  require(strings.HasSuffix(low,":kernel32.dll"),"unexpected DLL: %s",imp)
+                  for _,blocked:=range []string{"processprng","getsystemtimepreciseasfiletime","waitonaddress","wakebyaddress","getoverlappedresultex","gettemppath2"} {
+                      require(!strings.Contains(low,blocked),"post-NT6.1 static import: %s",imp)
+                  }
+              }
+              fmt.Printf("PE32+ AMD64 OS=6.1 subsystem=6.1 console; %d imports; embedded revision and pinned UDP module PASS\n",len(imports))
+          }
+          '@ | Set-Content -Encoding utf8 $checker
+          & $go run -mod=readonly $checker $exe "$reports/imports.txt" | Tee-Object "$reports/pe.txt"
+          # Test only commands that quit, with no service or network configuration.
+          Remove-Item Env:GOBETWEEN -ErrorAction SilentlyContinue
+          $env:LAB_EXE=$exe
+          $env:LAB_REPORTS=$reports
+          @'
+          from pathlib import Path
+          import os, subprocess
+          exe=os.environ["LAB_EXE"]
+          reports=Path(os.environ["LAB_REPORTS"])
+          for flag,name in [("--version","version"),("--help","help")]:
+              p=subprocess.run([exe,flag],capture_output=True,text=True,timeout=15)
+              (reports/(name+".txt")).write_text(p.stdout+p.stderr,encoding="utf-8")
+              assert p.returncode==0,(flag,p.returncode,p.stderr)
+              if flag=="--version":
+                  assert p.stdout.strip()=="0.8.2",p.stdout
+              else:
+                  assert all(x in p.stdout for x in ["gobetween","from-file","--config","--version"]),p.stdout
+              print(flag,"PASS",p.stdout.strip() if flag=="--version" else "")
+          '@ | python -
+      - name: Package only the laboratory executable and evidence
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          $work=Join-Path $env:RUNNER_TEMP 'gobetween-win2008r2-lab'
+          $pkg=Join-Path $work 'package'
+          $reports=Join-Path $work 'reports'
+          $exe=Join-Path $pkg 'gobetween.exe'
+          Copy-Item LICENSE "$pkg/LICENSE"
+          Copy-Item README.md "$pkg/README.md"
+          $hash=(Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  gobetween.exe" | Set-Content "$pkg/SHA256SUMS.txt"
+          @("LAB ONLY - NOT FOR PRODUCTION","Gobetween 0.8.2","source=$env:GITHUB_SHA","Go Legacy 1.27.5 amd64 v1 CGO=0 (SDK NOT_QUALIFIED, artifact 18171692250)","NT 6.1 physical runtime NOT TESTED; start/help only on runner, ACL test fixtures only.","No production config; no installation or service changes.") | Set-Content "$pkg/LAB-INFO.txt"
+          $zip=Join-Path $work "gobetween-0.8.2-windows-amd64-NT61-LAB-$($env:GITHUB_SHA.Substring(0,12)).zip"
+          Compress-Archive -Path "$pkg/*" -DestinationPath $zip
+          & python -m zipfile -t $zip
+          $env:LAB_ZIP=$zip
+          $env:LAB_HASH=$hash
+          @'
+          import hashlib, os, zipfile
+          with zipfile.ZipFile(os.environ["LAB_ZIP"]) as z:
+              assert sorted(z.namelist())==sorted(["gobetween.exe","LICENSE","README.md","SHA256SUMS.txt","LAB-INFO.txt"]),z.namelist()
+              assert z.testzip() is None
+              assert hashlib.sha256(z.read("gobetween.exe")).hexdigest()==os.environ["LAB_HASH"]
+              print("ZIP 5/5 entries, CRC and EXE SHA256 PASS")
+          '@ | python -
+          @("EXE size=$((Get-Item $exe).Length) SHA256=$hash","ZIP size=$((Get-Item $zip).Length) SHA256=$((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant())","NT6.1 runtime NOT TESTED; SDK full qualification NOT_QUALIFIED.") | Tee-Object "$reports/summary.txt"
+          Get-Content "$reports/summary.txt" >> $env:GITHUB_STEP_SUMMARY
+          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA -or (git status --porcelain --untracked-files=all)) { throw 'Checkout changed' }
+      - name: Upload laboratory ZIP after all checks
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: ${{ runner.temp }}/gobetween-win2008r2-lab/gobetween-0.8.2-windows-amd64-NT61-LAB-*.zip
+          archive: false
+          if-no-files-found: error
+      - name: Upload evidence, including any blocker
+        if: '!cancelled()'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: gobetween-win2008r2-lab-evidence
+          path: ${{ runner.temp }}/gobetween-win2008r2-lab/reports/
+          if-no-files-found: warn
