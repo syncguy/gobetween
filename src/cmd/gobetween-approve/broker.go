@@ -87,14 +87,23 @@ func loadConfig(path string) (config,netip.Addr,approval.Key,workHours,error) {
 	if c.MaxPending==0 { c.MaxPending=3 }
 	if c.MaxPending<1 || c.MaxPending>32 || c.SecretFile=="" { return c,netip.Addr{},key,workHours{},errors.New("max_pending must be 1..32 and secret_file required") }
 	if c.LogFile=="" { c.LogFile="approve.log" }
-	dir,err:=filepath.Abs(filepath.Dir(path))
+	absoluteConfig,err:=filepath.Abs(path)
 	if err!=nil { return c,netip.Addr{},key,workHours{},err }
+	dir:=filepath.Dir(absoluteConfig)
 	if !filepath.IsAbs(c.SecretFile) { c.SecretFile=filepath.Join(dir,c.SecretFile) }
 	if !filepath.IsAbs(c.LogFile) { c.LogFile=filepath.Join(dir,c.LogFile) }
 	if strings.EqualFold(filepath.Clean(c.SecretFile),filepath.Clean(c.LogFile)) ||
-		strings.EqualFold(filepath.Clean(path),filepath.Clean(c.LogFile)) {
+		strings.EqualFold(filepath.Clean(absoluteConfig),filepath.Clean(c.LogFile)) {
 		return c,netip.Addr{},key,workHours{},errors.New("log file must be distinct from config and secret")
 	}
+	// Existing aliases (hard links, junctions) also must not overlap either input.
+	if logInfo,e:=os.Stat(c.LogFile);e==nil {
+		for _,p:=range []string{absoluteConfig,c.SecretFile} {
+			if input,err:=os.Stat(p);err==nil && os.SameFile(logInfo,input) {
+				return c,netip.Addr{},key,workHours{},errors.New("log overlaps config or secret")
+			}
+		}
+	} else if !os.IsNotExist(e) { return c,netip.Addr{},key,workHours{},errors.New("cannot inspect log file") }
 	hours,err:=parseHours(c.WorkStart,c.WorkEnd)
 	if err!=nil { return c,netip.Addr{},key,workHours{},err }
 	key,err=approval.ReadKey(c.SecretFile)
@@ -299,13 +308,15 @@ type listener struct {
 	key approval.Key
 	b *broker
 	slots chan struct{}
+	done chan struct{}
 }
 func startListener(l net.Listener,gateway netip.Addr,key approval.Key,b *broker) *listener {
-	s:=&listener{Listener:l,gateway:gateway,key:key,b:b,slots:make(chan struct{},b.limit+4)}
+	s:=&listener{Listener:l,gateway:gateway,key:key,b:b,slots:make(chan struct{},b.limit+4),done:make(chan struct{})}
 	go s.serve()
 	return s
 }
 func (s *listener) serve() {
+	defer close(s.done)
 	for {
 		c,err:=s.Accept()
 		if err!=nil { s.b.availableSet(false); return }
