@@ -1,0 +1,9 @@
+{
+  "listen": "127.0.0.1:19443",
+  "gateway_ip": "127.0.0.1",
+  "secret_file": "approval.key",
+  "log_file": "approve.log",
+  "max_pending": 3,
+  "work_start": "",
+  "work_end": ""
+}
