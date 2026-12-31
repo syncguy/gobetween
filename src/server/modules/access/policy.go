@@ -1,0 +1,97 @@
+package access
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"strings"
+
+	"github.com/yyyar/gobetween/config"
+)
+
+// Decision values are ordered from least to most restrictive.
+type Decision uint8
+
+const (
+	Allow Decision = iota
+	Ask
+	Deny
+)
+
+type policyRule struct {
+	match AccessRule
+	decision Decision
+}
+type policyList struct {
+	fallback Decision
+	rules []policyRule
+	hasAsk bool
+}
+
+// Policy is immutable after construction. A missing local list is neutral.
+// The global default must be explicit deny.
+type Policy struct {
+	global policyList
+	local *policyList
+}
+
+func parseList(cfg *config.AccessConfig, global bool) (policyList, error) {
+	var p policyList
+	if cfg == nil { return p, errors.New("missing strict access configuration") }
+	switch cfg.Default {
+	case "deny": p.fallback = Deny
+	case "allow":
+		if global { return p, errors.New("strict global access requires default deny") }
+		p.fallback = Allow
+	default: return p, errors.New("strict access default must be allow or deny")
+	}
+	for _, raw := range cfg.Rules {
+		action, addr, ok := strings.Cut(raw, " ")
+		if !ok || addr == "" { return p, errors.New("invalid strict access rule") }
+		var d Decision
+		switch action {
+		case "allow": d = Allow
+		case "ask": d = Ask; p.hasAsk = true
+		case "deny": d = Deny
+		default: return p, errors.New("invalid strict access action")
+		}
+		// Preserve the legacy IP and CIDR matching rules. Only action is new.
+		r, err := ParseAccessRule("allow " + addr)
+		if err != nil { return p, fmt.Errorf("invalid strict access target: %w", err) }
+		p.rules = append(p.rules, policyRule{match:*r,decision:d})
+	}
+	return p,nil
+}
+
+// NewPolicy compiles independent global and local ACLs. Explicit UDP ask is
+// rejected during config validation; globally matched ask is denied by UDP.
+func NewPolicy(global, local *config.AccessConfig, isUDP bool) (*Policy,error) {
+	g,err:=parseList(global,true)
+	if err!=nil { return nil,err }
+	p:=&Policy{global:g}
+	if local!=nil {
+		l,err:=parseList(local,false)
+		if err!=nil { return nil,err }
+		if isUDP && l.hasAsk { return nil,errors.New("ask is not supported in UDP local access rules") }
+		p.local=&l
+	}
+	return p,nil
+}
+func (p policyList) decide(ip *net.IP) Decision {
+	for _,r:=range p.rules {
+		if r.match.Matches(ip) { return r.decision }
+	}
+	return p.fallback
+}
+func (p *Policy) Decide(ip *net.IP) Decision {
+	if p==nil || ip==nil || len(*ip)==0 { return Deny }
+	d:=p.global.decide(ip)
+	if p.local!=nil {
+		l:=p.local.decide(ip)
+		if l>d { d=l }
+	}
+	return d
+}
+func (p *Policy) HasAsk() bool {
+	return p!=nil && (p.global.hasAsk || (p.local!=nil && p.local.hasAsk))
+}
