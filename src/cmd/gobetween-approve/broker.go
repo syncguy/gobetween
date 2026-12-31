@@ -218,10 +218,10 @@ func (b *broker) submit(r approval.Request,deadline time.Time) *ticket {
 }
 // Cancel only the matching request; sending a deny to its buffered channel
 // releases a listener even if the operator's view still contains that ID.
-func (b *broker) cancel(id string) {
+func (b *broker) cancel(target *ticket) {
 	b.mu.Lock(); defer b.mu.Unlock()
 	for i,p:=range b.queue {
-		if p.req.ID==id {
+		if p==target {
 			b.queue=append(b.queue[:i],b.queue[i+1:]...)
 			p.result<-decision{false,b.epoch,"connection closed"}
 			return
@@ -278,7 +278,9 @@ func (b *broker) resolve(id string,allow bool,duration time.Duration) bool {
 func (b *broker) reply(c net.Conn,key approval.Key,p *ticket,d decision) error {
 	b.mu.Lock(); defer b.mu.Unlock()
 	now:=b.now()
-	if !b.activeLocked(now) || !now.Before(p.deadline) || d.epoch!=b.epoch {
+	b.sweepLocked(now)
+	_,grantPresent:=b.grants[p.scope]
+	if !b.activeLocked(now) || !now.Before(p.deadline) || d.epoch!=b.epoch || (d.why=="cached grant" && !grantPresent) {
 		d.allow=false;d.why="expired or invalidated"
 	}
 	resp:=approval.Response{Version:approval.Version,ID:p.req.ID,Decision:"deny"}
@@ -323,15 +325,15 @@ func (s *listener) handle(c net.Conn) {
 	if err!=nil { s.b.event("rejected unauthenticated or invalid request");return }
 	deadline:=start.Add(time.Duration(r.RemainingMS)*time.Millisecond)
 	p:=s.b.submit(r,deadline)
-	if err:=c.SetReadDeadline(deadline);err!=nil { s.b.cancel(r.ID);return }
+	if err:=c.SetReadDeadline(deadline);err!=nil { s.b.cancel(p);return }
 	closed:=make(chan struct{})
 	go func(){var x [1]byte;_,_=c.Read(x[:]);close(closed)}() // only one request is legal
 	timer:=time.NewTimer(time.Until(deadline));defer timer.Stop()
 	select {
 	case d:=<-p.result:
-		select {case <-closed:s.b.cancel(r.ID);return;default:}
+		select {case <-closed:s.b.cancel(p);return;default:}
 		_ = s.b.reply(c,s.key,p,d)
-	case <-closed:s.b.cancel(r.ID)
-	case <-timer.C:s.b.cancel(r.ID)
+	case <-closed:s.b.cancel(p)
+	case <-timer.C:s.b.cancel(p)
 	}
 }
