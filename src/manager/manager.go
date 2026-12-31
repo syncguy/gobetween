@@ -19,6 +19,8 @@ import (
 	"github.com/yyyar/gobetween/core"
 	"github.com/yyyar/gobetween/logging"
 	"github.com/yyyar/gobetween/server"
+	"github.com/yyyar/gobetween/server/modules/access"
+	"github.com/yyyar/gobetween/server/modules/approval"
 	"github.com/yyyar/gobetween/service"
 	"github.com/yyyar/gobetween/utils/codec"
 	"github.com/yyyar/gobetween/utils/profiler"
@@ -32,6 +34,9 @@ var servers = struct {
 
 /* default configuration for server */
 var defaults config.ConnectionOptions
+
+var strictAccess bool
+var approvals *approval.Client
 
 /* services */
 var services []core.Service
@@ -52,6 +57,9 @@ func Initialize(cfg config.Config) {
 	// save defaults for futher reuse
 	defaults = cfg.Defaults
 	initDefaults()
+	if err := initApproval(cfg); err != nil {
+		log.Fatal(err)
+	}
 
 	//Initialize global sections
 	initConfigGlobals(&cfg)
@@ -61,7 +69,7 @@ func Initialize(cfg config.Config) {
 
 	// Go through config and start servers for each server
 	for name, serverCfg := range cfg.Servers {
-		if serverCfg.Access == nil && cfg.Defaults.Access != nil {
+		if !strictAccess && serverCfg.Access == nil && cfg.Defaults.Access != nil {
 			serverCfg.Access = cfg.Defaults.Access
 		}
 		err := Create(name, serverCfg)
@@ -74,6 +82,50 @@ func Initialize(cfg config.Config) {
 	initProfiler(&cfg)
 
 	log.Info("Initialized")
+}
+
+// initApproval is called before any publication is started. It never puts the
+// shared secret in the public server configuration or API.
+func initApproval(cfg config.Config) error {
+	strictAccess = false
+	approvals = nil
+	switch cfg.Defaults.AccessMode {
+	case "", "legacy":
+		if cfg.Approval != nil || cfg.Defaults.ApprovalTimeout != "" || cfg.Defaults.MaxPendingApprovals != nil {
+			return errors.New("approval requires defaults.access_mode = strict")
+		}
+		if cfg.Defaults.Access != nil {
+			for _, r := range cfg.Defaults.Access.Rules {
+				if strings.HasPrefix(r, "ask ") {
+					return errors.New("ask requires defaults.access_mode = strict")
+				}
+			}
+		}
+		return nil
+	case "strict":
+		strictAccess = true
+	default:
+		return errors.New("invalid defaults.access_mode")
+	}
+	p, err := access.NewPolicy(cfg.Defaults.Access, nil, false)
+	if err != nil { return err }
+	if cfg.Approval == nil {
+		if p.HasAsk() || cfg.Defaults.ApprovalTimeout != "" || cfg.Defaults.MaxPendingApprovals != nil {
+			return errors.New("strict ask or approval limits require an approval endpoint")
+		}
+		return nil
+	}
+	timeout := 30 * time.Second
+	if cfg.Defaults.ApprovalTimeout != "" {
+		timeout, err = time.ParseDuration(cfg.Defaults.ApprovalTimeout)
+		if err != nil { return errors.New("invalid approval_timeout") }
+	}
+	limit := 3
+	if cfg.Defaults.MaxPendingApprovals != nil { limit = *cfg.Defaults.MaxPendingApprovals }
+	key, err := approval.ReadKey(cfg.Approval.SecretFile)
+	if err != nil { return err }
+	approvals, err = approval.NewClient(cfg.Approval.Address, key, timeout, limit)
+	return err
 }
 
 func initDefaults() {
@@ -193,12 +245,23 @@ func Create(name string, cfg config.Server) error {
 		return errors.New("Server with this name already exists: " + name)
 	}
 
+	if cfg.AccessMode != "" || cfg.ApprovalTimeout != "" || cfg.MaxPendingApprovals != nil {
+		return errors.New("access_mode and approval limits are global-only")
+	}
 	c, err := prepareConfig(name, cfg, defaults)
 	if err != nil {
 		return err
 	}
 
-	server, err := server.New(name, c)
+	var policy *access.Policy
+	if strictAccess {
+		policy, err = access.NewPolicy(defaults.Access, c.Access, c.Protocol == "udp")
+		if err != nil { return err }
+		if policy.HasAsk() && approvals == nil {
+			return errors.New("ask requires a configured global approval endpoint")
+		}
+	}
+	server, err := server.NewWithAccess(name, c, policy, approvals)
 
 	if err != nil {
 		return err
