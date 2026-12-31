@@ -58,6 +58,7 @@ type Server struct {
 
 	/* Access module checks if client is allowed to connect */
 	access *access.Access
+	policy *access.Policy
 
 	/* ----- sessions ----- */
 	sessions map[string]*session.Session
@@ -117,6 +118,10 @@ func (cp *connPool) close() {
  * Creates new UDP server
  */
 func New(name string, cfg config.Server) (*Server, error) {
+	return NewWithAccess(name, cfg, nil)
+}
+
+func NewWithAccess(name string, cfg config.Server, policy *access.Policy) (*Server, error) {
 
 	statsHandler := stats.NewHandler(name)
 	scheduler := &scheduler.Scheduler{
@@ -134,8 +139,9 @@ func New(name string, cfg config.Server) (*Server, error) {
 		sessions:  make(map[string]*session.Session),
 	}
 
-	/* Add access if needed */
-	if cfg.Access != nil {
+	server.policy = policy
+	/* Add legacy access if needed */
+	if policy == nil && cfg.Access != nil {
 		access, err := access.NewAccess(cfg.Access)
 		if err != nil {
 			return nil, fmt.Errorf("Could not initialize access restrictions: %v", err)
@@ -258,6 +264,11 @@ func (this *Server) serve() {
 				continue
 			}
 
+			// A global ask match for UDP is denied without any approval request.
+			if this.policy != nil && this.policy.Decide(&clientAddr.IP) != access.Allow {
+				log.Debug("UDP client disallowed by strict access: ", clientAddr.IP)
+				continue
+			}
 			if this.access != nil {
 				if !this.access.Allows(&clientAddr.IP) {
 					log.Debug("Client disallowed to connect: ", clientAddr.IP)
