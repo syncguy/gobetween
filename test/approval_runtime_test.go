@@ -215,7 +215,7 @@ func runApprovalRuntime(t *testing.T,format string) {
 	u,e:=net.Dial("udp",udpBind);if e!=nil{t.Fatal(e)}
 	if _,e=u.Write([]byte("udp"));e!=nil{t.Fatal(e)};u.Close()
 	_ = udpBackend.SetReadDeadline(time.Now().Add(200*time.Millisecond))
-	if n,_,e:=udpBackend.ReadFrom(make([]byte,32));n!=0||e==nil{t.Fatal("UDP ask reached backend")}
+	if n,_,e:=udpBackend.ReadFrom(make([]byte,32));n!=0||e==nil{t.Fatal("UDP ask reached backend")} else if ne,ok:=e.(net.Error);!ok||!ne.Timeout(){t.Fatal("UDP backend readiness error",e)}
 	noRequest()
 	// Server stop cancels a pending approval, even without an operator reply.
 	stopping:=dial(dynamicBind);c=next("dynamic",stopping)
@@ -228,7 +228,10 @@ func runApprovalRuntime(t *testing.T,format string) {
 	if ne,ok:=e.(net.Error);ok&&ne.Timeout(){t.Fatal("approval connection timed out rather than cancelled")}
 	c.conn.Close();checkCount(3)
 	noRequest()
+	// No administrator listener means an immediate closed client, never fail-open.
+	operator.Close()
+	closed(dial(askBind));checkCount(3)
 	direct=dial(directBind);readExact(direct,greeting);direct.Close();checkCount(4)
-	t.Log("matrix runtime: deny/no backend, one ask, payload, pool isolation, active limit, replay, wrong MAC, refusal, timeout, UDP deny, dynamic create, stop PASS")
+	t.Log("matrix runtime: deny/no backend, one ask, payload, pool isolation, active limit, replay, wrong MAC, refusal, timeout, UDP deny, dynamic create, stop, operator unavailable PASS")
 }
 
