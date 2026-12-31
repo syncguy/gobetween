@@ -80,32 +80,6 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Test Approve integration and native Windows controls with pinned SDK
-        run: |
-          $ErrorActionPreference='Stop'
-          $PSNativeCommandUseErrorActionPreference=$true
-          $work=Join-Path $env:RUNNER_TEMP 'gobetween-approve-win2008r2-lab'
-          $reports=Join-Path $work 'reports'
-          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA -or (git status --porcelain --untracked-files=all)) { throw 'Checkout identity or cleanliness mismatch' }
-          foreach ($file in @(git diff --name-only ef90b0feadb722e3e19a0aec98052c2fe0a511b4 HEAD)) {
-            if ($file -cne '.github/workflows/ask-qualification.yml' -and $file -cne '.github/workflows/lab-approve-win2008r2.yml' -and $file -notlike 'src/cmd/gobetween-approve/*') { throw "Unexpected change: $file" }
-          }
-          $go=Join-Path $env:GOROOT 'bin/go.exe'
-          if ((Get-Command go.exe).Source -ne $go -or (& $go env GOAMD64) -ne 'v1') { throw 'Wrong compiler or AMD64 baseline' }
-          # Exact server implementation and pinned SDK already passed the full server suite
-          # on 28d0238, run 52952299465 / job 163944720121, step 5. The allowed
-          # diff above excludes all server, module, test, and SDK changes. Re-test the
-          # real gateway/Approve integration below; do not rerun the unchanged suite.
-          "Reused exact unchanged server Legacy Go suite: https://github.com/syncguy/gobetween/actions/runs/52952299465/job/163944720121 (step 5)" | Tee-Object "$reports/server-prior-qualification.txt"
-          Push-Location src
-          try { & $go test -mod=readonly -tags=netgo -v -count=1 -timeout=3m ./cmd/gobetween-approve | Tee-Object "$reports/approve-tests.txt" }
-          finally { Pop-Location }
-          $tests=@('TestGrantLifecycle','TestQueueReplayAndStaleDecision','TestScheduleAndLock','TestConfigGuards','TestAuthenticatedLoopback','TestGatewayApproveIntegration','TestNativeWindowControls','TestAuditFailureDenies')
-          foreach ($test in $tests) {
-            $hits=@(Select-String -Path "$reports/approve-tests.txt" -Pattern "^--- PASS: $test ")
-            if ($hits.Count -ne 1) { throw "Missing exact test pass $test" }
-          }
-          "Server prior legacy:16/16, ASK runtime:4/4 (unchanged); Approve:8/8 (including actual gateway and hidden Win32 window)" | Tee-Object "$reports/test-summary.txt"
       - name: Build separate NT6.1 console and GUI executables
         run: |
           $ErrorActionPreference='Stop'
@@ -124,6 +98,35 @@ jobs:
           @("source=$env:GITHUB_SHA","server_base=ef90b0feadb722e3e19a0aec98052c2fe0a511b4","sdk=NOT_QUALIFIED artifact 18171692250","run=$env:GITHUB_RUN_ID","CGO=0 GOAMD64=v1 GUI=-H=windowsgui") | Set-Content "$reports/build.txt"
           & $go version -m "$pkg/gobetween.exe" | Tee-Object "$reports/server-modules.txt"
           & $go version -m "$pkg/gobetween-approve.exe" | Tee-Object "$reports/approve-modules.txt"
+      - name: Test Approve integration and native Windows controls with pinned SDK
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          $work=Join-Path $env:RUNNER_TEMP 'gobetween-approve-win2008r2-lab'
+          $reports=Join-Path $work 'reports'
+          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA -or (git status --porcelain --untracked-files=all)) { throw 'Checkout identity or cleanliness mismatch' }
+          foreach ($file in @(git diff --name-only ef90b0feadb722e3e19a0aec98052c2fe0a511b4 HEAD)) {
+            if ($file -cne '.github/workflows/ask-qualification.yml' -and $file -cne '.github/workflows/lab-approve-win2008r2.yml' -and $file -notlike 'src/cmd/gobetween-approve/*') { throw "Unexpected change: $file" }
+          }
+          $go=Join-Path $env:GOROOT 'bin/go.exe'
+          if ((Get-Command go.exe).Source -ne $go -or (& $go env GOAMD64) -ne 'v1') { throw 'Wrong compiler or AMD64 baseline' }
+          # Exact server implementation and pinned SDK already passed the full server suite
+          # on 28d0238, run 52952299465 / job 163944720121, step 5. The allowed
+          # diff above excludes all server, module, test, and SDK changes. Re-test the
+          # real gateway/Approve integration below; do not rerun the unchanged suite.
+          "Reused exact unchanged server Legacy Go suite: https://github.com/syncguy/gobetween/actions/runs/52952299465/job/163944720121 (step 5)" | Tee-Object "$reports/server-prior-qualification.txt"
+          $env:APPROVE_LAB_EXE=Join-Path $work 'package/gobetween-approve.exe'
+          if (!(Test-Path $env:APPROVE_LAB_EXE)) { throw 'Missing packaged GUI executable for native activation test' }
+          Push-Location src
+          try { & $go test -mod=readonly -tags=netgo -v -count=1 -timeout=3m ./cmd/gobetween-approve | Tee-Object "$reports/approve-tests.txt" }
+          finally { Pop-Location }
+          $tests=@('TestGrantLifecycle','TestQueueReplayAndStaleDecision','TestScheduleAndLock','TestConfigGuards','TestAuthenticatedLoopback','TestGatewayApproveIntegration','TestNativeWindowControls','TestAuditFailureDenies','TestStartupReadiness','TestExitConfirmation','TestNativeSingleInstanceActivation','TestOccupiedPortMessage')
+          foreach ($test in $tests) {
+            $hits=@(Select-String -Path "$reports/approve-tests.txt" -Pattern "^--- PASS: $test ")
+            if ($hits.Count -ne 1) { throw "Missing exact test pass $test" }
+          }
+          if (!(Select-String -Path "$reports/approve-tests.txt" -SimpleMatch "packaged EXE: duplicate activation and --version/--check-config bypass PASS")) { throw "Packaged executable activation not demonstrated" }
+          "Server prior legacy:16/16, ASK runtime:4/4 (unchanged); Approve:12/12 (actual gateway, hidden Win32, packaged EXE duplicate activation)" | Tee-Object "$reports/test-summary.txt"
       - name: Verify PE target, embedded source, static imports and executable entry points
         run: |
           $ErrorActionPreference='Stop'
@@ -206,7 +209,7 @@ jobs:
           reports=Path(os.environ["LAB_REPORTS"])
           cases=[
               ("server-version",[str(pkg/"gobetween.exe"),"--version"],0,"0.8.2"),
-              ("approve-version",[str(pkg/"gobetween-approve.exe"),"--version"],0,os.environ["GITHUB_SHA"]),
+              ("approve-version",[str(pkg/"gobetween-approve.exe"),"--version"],0,"Gobetween Approve v1.1 ("+os.environ["GITHUB_SHA"]+")"),
               ("approve-check",[str(pkg/"gobetween-approve.exe"),"--check-config","--config",str(check/"approve.json")],0,"configuration and key valid"),
               ("approve-invalid",[str(pkg/"gobetween-approve.exe"),"--check-config","--config",str(check/"missing.json")],1,"cannot open config"),
           ]
@@ -229,7 +232,7 @@ jobs:
           $hash1=(Get-FileHash "$pkg/gobetween.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
           $hash2=(Get-FileHash "$pkg/gobetween-approve.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
           @("$hash1  gobetween.exe","$hash2  gobetween-approve.exe") | Set-Content "$pkg/SHA256SUMS.txt"
-          @("LAB ONLY - NOT FOR PRODUCTION","source=$env:GITHUB_SHA","Go Legacy 1.27.5 amd64 v1 CGO=0, SDK NOT_QUALIFIED artifact 18171692250","Physical NT6.1/XP, visible tray, actual WTS lock/unlock, production NOT TESTED","Hidden Win32 controls and simulated lock tested on Windows Server 2022; actual TCP integration on loopback.") | Set-Content "$pkg/LAB-INFO.txt"
+          @("LAB ONLY - NOT FOR PRODUCTION","Gobetween Approve v1.1, HMAC protocol v1","source=$env:GITHUB_SHA","Go Legacy 1.27.5 amd64 v1 CGO=0, SDK NOT_QUALIFIED artifact 18171692250","Physical NT6.1/XP, visible tray, actual WTS lock/unlock, production NOT TESTED","Hidden Win32 controls, simulated lock/startup readiness, actual packaged duplicate activation tested on Windows Server 2022; actual TCP integration on loopback.") | Set-Content "$pkg/LAB-INFO.txt"
           $zip=Join-Path $work "gobetween-approve-windows-amd64-NT61-LAB-$($env:GITHUB_SHA.Substring(0,12)).zip"
           Compress-Archive -Path "$pkg/*" -DestinationPath $zip
           $env:LAB_ZIP=$zip

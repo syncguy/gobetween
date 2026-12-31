@@ -73,6 +73,9 @@ var (
 	wtsRegister=wtsapi32.NewProc("WTSRegisterSessionNotification")
 	wtsUnregister=wtsapi32.NewProc("WTSUnRegisterSessionNotification")
 	registerWindowMessage=user32.NewProc("RegisterWindowMessageW")
+	findWindow=user32.NewProc("FindWindowW")
+	createMutex=kernel32.NewProc("CreateMutexW")
+	closeHandle=kernel32.NewProc("CloseHandle")
 )
 
 const (
@@ -98,6 +101,13 @@ const (
 	idRevoke=110
 	idExit=111
 	idShow=112
+	// Stable, product-specific names; Local limits the mutex to the current session.
+	instanceName=`Local\GobetweenApprove.9eb9f5c1-2eba-4c4c-9ef0-fe7aaa27b7a4`
+	windowClassName="GobetweenApproveWindow.9eb9f5c1-2eba-4c4c-9ef0-fe7aaa27b7a4"
+	activationName="GobetweenApprove.Show.9eb9f5c1-2eba-4c4c-9ef0-fe7aaa27b7a4"
+	instanceTimeout=3*time.Second
+	exitPromptStyle=0x0004|0x0020|0x0100 // MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 (No)
+	idYes=6
 )
 
 type point struct { X,Y int32 }
@@ -145,7 +155,11 @@ type application struct {
 	revealAfter time.Time
 	tray,registered,locked,listenerOK bool
 	listener *listener
-	taskbarMessage uint32
+	taskbarMessage,activationMessage uint32
+	confirmingExit bool
+	desktopCheck func() bool // test seam; production always checks the input desktop
+	exitQuestion func(uintptr)bool // test seam; production always asks via MessageBoxW
+	activationCount int // count only in tests
 	testMode bool
 }
 
@@ -163,6 +177,38 @@ func enabled(hwnd uintptr,yes bool) {
 	if hwnd!=0 { enableWindow.Call(hwnd,v) }
 }
 func box(text string) { messageBox.Call(0,uintptr(unsafe.Pointer(utf16(text))),uintptr(unsafe.Pointer(utf16("Gobetween Approve"))),0x10) }
+
+func confirmExit(hwnd uintptr) bool {
+	r,_,_:=messageBox.Call(hwnd,uintptr(unsafe.Pointer(utf16("Завершить Gobetween Approve?\r\nНовые запросы ASK будут отклоняться, ожидающие запросы и временные разрешения будут отменены."))),uintptr(unsafe.Pointer(utf16("Gobetween Approve — выход"))),exitPromptStyle)
+	return r==idYes // any failure or dismissal is No
+}
+
+func activationID()(uint32,error){
+	r,_,err:=registerWindowMessage.Call(uintptr(unsafe.Pointer(utf16(activationName))))
+	if r==0{return 0,fmt.Errorf("не удалось зарегистрировать сообщение активации: %w",err)}
+	return uint32(r),nil
+}
+
+// The mutex is a lifetime marker, never acquired/owned by a thread. A second
+// launch may only post the registered Show message to the existing exact class.
+// No configuration, authentication data or decisions cross this local channel.
+func claimInstance()(uintptr,bool,error){
+	h,_,err:=createMutex.Call(0,0,uintptr(unsafe.Pointer(utf16(instanceName))))
+	if h==0{return 0,false,fmt.Errorf("не удалось проверить единственный экземпляр Approve: %w",err)}
+	if err!=syscall.Errno(183){return h,false,nil} // ERROR_ALREADY_EXISTS
+	defer closeHandle.Call(h)
+	msg,e:=activationID();if e!=nil{return 0,false,e}
+	deadline:=time.Now().Add(instanceTimeout)
+	for {
+		w,_,_:=findWindow.Call(uintptr(unsafe.Pointer(utf16(windowClassName))),0)
+		if w!=0 {
+			ok,_,_:=postMessage.Call(w,uintptr(msg),0,0)
+			if ok!=0{return 0,true,nil}
+		}
+		if !time.Now().Before(deadline){return 0,false,errors.New("Gobetween Approve уже запущен в этом сеансе, но его окно недоступно. Повторите попытку.")}
+		time.Sleep(50*time.Millisecond)
+	}
+}
 
 func desktopName(h uintptr) string {
 	if h==0 {return ""}
@@ -184,8 +230,15 @@ func inputDesktopAvailable() bool {
 func (a *application) refreshAvailability() {
 	if a.listener!=nil { select {case <-a.listener.done:a.listenerOK=false;default:} }
 	_,was,_,_,_:=a.b.state()
-	available:=a.registered && !a.locked && a.listenerOK && inputDesktopAvailable()
+	check:=a.desktopCheck;if check==nil{check=inputDesktopAvailable}
+	available:=a.registered && !a.locked && a.listenerOK && a.listener!=nil && check()
 	if available!=was { a.b.availableSet(available) }
+}
+// Only the first successful initialization may invoke this. Unlock and later
+// availability transitions intentionally never call it.
+func (a *application) armAtStartup() bool {
+	a.refreshAvailability()
+	return a.b.arm() // checks availability, work hours and a successful audit write
 }
 func (a *application) control(class,title string,style uintptr,x,y,w,h,id int)(uintptr,error){
 	p,_,err:=createWindow.Call(0,uintptr(unsafe.Pointer(utf16(class))),uintptr(unsafe.Pointer(utf16(title))),style,
@@ -200,7 +253,7 @@ func (a *application) initWindow() error {
 	a.instance,_,_=getModule.Call(0)
 	a.icon,_,_=loadIcon.Call(0,32512)
 	cursor,_,_:=loadCursor.Call(0,32512)
-	name:=utf16("GobetweenApproveWindowV1")
+	name:=utf16(windowClassName)
 	wc:=wndClassEx{size:uint32(unsafe.Sizeof(wndClassEx{})),proc:windowCallback,instance:a.instance,
 		icon:a.icon,cursor:cursor,background:6,className:name,iconSm:a.icon}
 	if r,_,e:=registerClass.Call(uintptr(unsafe.Pointer(&wc)));r==0 {
@@ -304,14 +357,23 @@ func (a *application) tick() {
 		enabled(a.buttons[idNext],false)
 	}
 }
+func (a *application) requestExit() {
+	if a.confirmingExit || a.hwnd==0{return}
+	a.confirmingExit=true
+	ask:=a.exitQuestion;if ask==nil{ask=confirmExit}
+	yes:=ask(a.hwnd)
+	a.confirmingExit=false
+	if yes && a.hwnd!=0 { a.b.pause();destroyWindow.Call(a.hwnd) }
+}
 func (a *application) command(id int) {
+	// No decision, pause, grant or queue change occurs merely by asking to exit.
+	if id==idExit {a.requestExit();return}
 	// For explicit allow, refresh input desktop immediately, not just on timer.
 	if !a.testMode {a.refreshAvailability()}
 	switch id {
 	case idArm: a.b.arm()
 	case idPause: a.b.pause()
 	case idRevoke: a.b.revoke()
-	case idExit: a.b.pause();destroyWindow.Call(a.hwnd);return
 	case idShow: a.reveal()
 	case idNext:
 		if a.settled {a.shown=nil;a.settled=false}
@@ -368,7 +430,15 @@ func windowProc(hwnd uintptr,msg uint32,w,l uintptr) uintptr {
 		killTimer.Call(hwnd,1)
 		if a.registered {wtsUnregister.Call(hwnd)}
 		a.deleteTray()
+		a.hwnd=0
 		postQuit.Call(0);return 0
+	}
+	if a.activationMessage!=0 && msg==a.activationMessage {
+		// Intentionally ignore both parameters. This message cannot arm, permit,
+		// deny or modify any request/grant. It only makes the original window visible.
+		if a.testMode{a.activationCount++}
+		if a.hwnd!=0{a.reveal()}
+		return 0
 	}
 	if a.taskbarMessage!=0 && msg==a.taskbarMessage {
 		if !a.addTray() { a.b.pause();a.reveal() }
@@ -389,6 +459,12 @@ func openLog(c config,path string)(*os.File,error) {
 	return f,nil
 }
 func run(path string,check bool) error {
+	if !check {
+		h,already,err:=claimInstance()
+		if err!=nil{return err}
+		if already{return nil}
+		defer closeHandle.Call(h)
+	}
 	c,gateway,key,hours,err:=loadConfig(path)
 	if err!=nil {return err}
 	if check {fmt.Println("configuration and key valid");return nil}
@@ -396,10 +472,14 @@ func run(path string,check bool) error {
 	logger:=log.New(f,"",log.LstdFlags)
 	b:=newBroker(c.MaxPending,hours,logger)
 	l,err:=net.Listen("tcp",c.Listen)
-	if err!=nil{return fmt.Errorf("cannot listen: %w",err)}
+	if err!=nil{
+		if errors.Is(err,syscall.Errno(10048)){return fmt.Errorf("Адрес прослушивания %s занят другим процессом. Выберите свободный порт.",c.Listen)}
+		return fmt.Errorf("Не удалось открыть адрес прослушивания %s: %w",c.Listen,err)
+	}
 	defer l.Close()
 	runtime.LockOSThread();defer runtime.UnlockOSThread()
-	a:=&application{b:b,gateway:gateway.String(),listenerOK:true}
+	msgID,err:=activationID();if err!=nil{return err}
+	a:=&application{b:b,gateway:gateway.String(),listenerOK:true,activationMessage:msgID}
 	if err:=a.initWindow();err!=nil{return err}
 	if !a.addTray(){destroyWindow.Call(a.hwnd);return errors.New("cannot register notification-area icon")}
 	taskbar,_,_:=registerWindowMessage.Call(uintptr(unsafe.Pointer(utf16("TaskbarCreated"))))
@@ -407,7 +487,11 @@ func run(path string,check bool) error {
 	a.initSessionNotification()
 	s:=startListener(l,gateway,key,b);a.listener=s;defer s.Close()
 	if r,_,_:=setTimer.Call(a.hwnd,1,200,0);r==0 {destroyWindow.Call(a.hwnd);return errors.New("cannot create UI timer")}
-	logger.Printf("started paused; listen=%q gateway=%q revision=%q",c.Listen,gateway.String(),revision)
+	if err:=b.event("started; listen=%q gateway=%q revision=%q",c.Listen,gateway.String(),revision);err!=nil{
+		destroyWindow.Call(a.hwnd);return errors.New("Не удалось записать журнал запуска Approve.")
+	}
+	if !a.armAtStartup(){b.event("startup remained paused: readiness, work hours or audit check failed")}
+	a.tick()
 	a.reveal()
 	var msg winMessage
 	for {
@@ -426,7 +510,7 @@ func main() {
 	check:=flag.Bool("check-config",false,"validate config and key without listening")
 	version:=flag.Bool("version",false,"print version and exit")
 	flag.Parse()
-	if *version {fmt.Printf("Gobetween Approve v1 (%s)\n",revision);return}
+	if *version {fmt.Printf("Gobetween Approve v1.1 (%s)\n",revision);return}
 	if err:=run(*cfg,*check);err!=nil {
 		fmt.Fprintln(os.Stderr,err)
 		if !*check {box(err.Error())}
