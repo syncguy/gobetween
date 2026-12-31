@@ -1,0 +1,264 @@
+name: Gobetween Approve laboratory Windows Server 2008 R2 x64
+on:
+  push:
+    branches: [feature/ask]
+    paths:
+      - 'src/cmd/gobetween-approve/**'
+      - '.github/workflows/lab-approve-win2008r2.yml'
+  workflow_dispatch:
+concurrency:
+  group: approve-nt61-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+  actions: read
+env:
+  GO_VERSION: "1.27.5"
+  GOTOOLCHAIN: local
+  GOOS: windows
+  GOARCH: amd64
+  GOAMD64: v1
+  CGO_ENABLED: "0"
+  GOENV: "off"
+  GOWORK: "off"
+  GOFLAGS: "-mod=readonly"
+jobs:
+  lab:
+    if: github.repository == 'syncguy/gobetween' && github.ref == 'refs/heads/feature/ask'
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Fetch exact cross-repository internal artifact through GitHub Actions authorization
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $work=Join-Path $env:RUNNER_TEMP 'gobetween-approve-win2008r2-lab'
+          New-Item -ItemType Directory -Path "$work/reports" -Force | Out-Null
+          $uri='https://api.github.com/repos/syncguy/go-legacy-winxp/actions/artifacts/18171692250'
+          $headers=@{Authorization="Bearer $env:GH_TOKEN";Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'}
+          try {
+            $meta=Invoke-RestMethod -Uri $uri -Headers $headers
+            if ($meta.id -ne 18171692250 -or $meta.workflow_run.id -ne 52586120779 -or $meta.workflow_run.head_sha -cne '81a450065cee6ad23d4da4ab92b58b16456f9bf2' -or $meta.expired -or $meta.digest -cne 'sha256:89c9fa4fdd56570cd0310eec1a60327b7ec58bd6240de44d6a32df1f53f61994') { throw 'Artifact identity mismatch' }
+            $meta | ConvertTo-Json -Depth 8 | Set-Content "$work/reports/artifact-metadata.json"
+            # PowerShell strips Authorization across the GitHub storage redirect by default.
+            Invoke-WebRequest -Uri "$uri/zip" -Headers $headers -OutFile "$work/sdk-artifact.zip" -MaximumRedirection 5
+          } catch {
+            $status=$_.Exception.Response.StatusCode
+            "Cross-repository artifact access failed; HTTP status=$status; exception=$($_.Exception.GetType().Name)" | Set-Content "$work/reports/artifact-access.txt"
+            Get-Content "$work/reports/artifact-access.txt"
+            throw 'Cannot retrieve pinned internal artifact with this job token. No fallback or release is permitted.'
+          }
+          if ((Get-FileHash "$work/sdk-artifact.zip" -Algorithm SHA256).Hash -ne '89c9fa4fdd56570cd0310eec1a60327b7ec58bd6240de44d6a32df1f53f61994') { throw 'Outer artifact SHA256 mismatch' }
+          Expand-Archive "$work/sdk-artifact.zip" "$work/sdk-artifact"
+          $inner="$work/sdk-artifact/go-legacy-win7-rng-abi.windows_amd64.zip"
+          if ((Get-FileHash $inner -Algorithm SHA256).Hash -ne '1699136be6092cdceec10d5dbe9c519169e3287abf7fd43123c456b38cfe4ad9') { throw 'Inner SDK SHA256 mismatch' }
+          $id=Get-Content "$work/sdk-artifact/candidate-identity.json" -Raw | ConvertFrom-Json
+          $proof=Get-Content "$work/sdk-artifact/archive-repair.json" -Raw | ConvertFrom-Json
+          if ($id.source -cne '047f46270eae4fcb27368ec9e45466c5f1045910' -or $id.src_tree -cne '13d8d9905acc485962964bbc2d66b11a50f8d017' -or $id.status -cne 'NOT_QUALIFIED' -or $id.sdk_zip_sha256 -cne '1699136be6092cdceec10d5dbe9c519169e3287abf7fd43123c456b38cfe4ad9' -or $proof.unchanged_entries -ne 15707 -or $proof.crc -cne 'PASS') { throw 'SDK identity or repair proof mismatch' }
+          $id | ConvertTo-Json | Set-Content "$work/reports/sdk-identity.json"
+          $proof | ConvertTo-Json | Set-Content "$work/reports/sdk-repair.json"
+          & python -m zipfile -t $inner
+          if ($LASTEXITCODE -ne 0) { throw 'SDK CRC check failed' }
+          Expand-Archive $inner "$work/sdk"
+          $root=Join-Path $work 'sdk/go-legacy-win7'
+          $go=Join-Path $root 'bin/go.exe'
+          if ((Get-FileHash $go -Algorithm SHA256).Hash -ne '0da28031383aa185b98abd4c221393a50268a16a861dc70e94c96e2b07ada023' -or (Get-FileHash "$root/go.env" -Algorithm SHA256).Hash -ne '98fcab78e155e9fa0c36b18874add30724d04c2452078117c78618107ebfbc9e' -or (Get-FileHash "$root/src/internal/syscall/windows/zsyscall_windows.go" -Algorithm SHA256).Hash -ne 'c0dd3c4eafaa31ded911e39793731179b888f2a106df618cb2fe266de6a40947') { throw 'Extracted SDK files mismatch' }
+          $env:GOROOT=$root
+          Remove-Item Env:GOPROXY,Env:GOSUMDB -ErrorAction SilentlyContinue
+          $defaults=(& $go env -json GOVERSION GOROOT GOTOOLCHAIN CGO_ENABLED GOOS GOARCH GOPROXY GOSUMDB GOEXE) | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $defaults.GOVERSION -cne 'go1.27.5' -or $defaults.GOROOT -ne $root -or $defaults.GOTOOLCHAIN -cne 'local' -or $defaults.CGO_ENABLED -cne '0' -or $defaults.GOOS -cne 'windows' -or $defaults.GOARCH -cne 'amd64' -or $defaults.GOPROXY -cne 'https://proxy.golang.org,direct' -or $defaults.GOSUMDB -cne 'sum.golang.org' -or $defaults.GOEXE -cne '.exe') { throw 'Wrong extracted SDK environment' }
+          $defaults | ConvertTo-Json | Tee-Object "$work/reports/sdk-env.json"
+          "GOROOT=$root" >> $env:GITHUB_ENV
+          (Join-Path $root 'bin') >> $env:GITHUB_PATH
+      - name: Preserve source line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Test both authorization sides and native Windows controls with pinned SDK
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          $work=Join-Path $env:RUNNER_TEMP 'gobetween-approve-win2008r2-lab'
+          $reports=Join-Path $work 'reports'
+          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA -or (git status --porcelain --untracked-files=all)) { throw 'Checkout identity or cleanliness mismatch' }
+          foreach ($file in @(git diff --name-only ef90b0feadb722e3e19a0aec98052c2fe0a511b4 HEAD)) {
+            if ($file -cne '.github/workflows/ask-qualification.yml' -and $file -cne '.github/workflows/lab-approve-win2008r2.yml' -and $file -notlike 'src/cmd/gobetween-approve/*') { throw "Unexpected change: $file" }
+          }
+          $go=Join-Path $env:GOROOT 'bin/go.exe'
+          if ((Get-Command go.exe).Source -ne $go -or (& $go env GOAMD64) -ne 'v1') { throw 'Wrong compiler or AMD64 baseline' }
+          & $go test -mod=readonly -tags=netgo -v -count=1 -timeout=4m ./test/... | Tee-Object "$reports/server-tests.txt"
+          $legacy=@(Select-String -Path "$reports/server-tests.txt" -Pattern '^\s*--- PASS: TestLegacyDefaultsAccess/(toml|json)/[a-z_]+')
+          $runtime=@(Select-String -Path "$reports/server-tests.txt" -Pattern '^\s*--- PASS: TestApprovalRuntime/(strict|legacy)/(toml|json)')
+          if ($legacy.Count -ne 16 -or $runtime.Count -ne 4) { throw 'Server scenario count mismatch' }
+          Push-Location src
+          try { & $go test -mod=readonly -tags=netgo -v -count=1 -timeout=3m ./cmd/gobetween-approve | Tee-Object "$reports/approve-tests.txt" }
+          finally { Pop-Location }
+          $tests=@('TestGrantLifecycle','TestQueueReplayAndStaleDecision','TestScheduleAndLock','TestConfigGuards','TestAuthenticatedLoopback','TestGatewayApproveIntegration','TestNativeWindowControls')
+          foreach ($test in $tests) {
+            $hits=@(Select-String -Path "$reports/approve-tests.txt" -Pattern "^--- PASS: $test ")
+            if ($hits.Count -ne 1) { throw "Missing exact test pass $test" }
+          }
+          "Server legacy:16/16; server ASK runtime:4/4; Approve:7/7 (including actual gateway and hidden Win32 window)" | Tee-Object "$reports/test-summary.txt"
+      - name: Build separate NT6.1 console and GUI executables
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          $work=Join-Path $env:RUNNER_TEMP 'gobetween-approve-win2008r2-lab'
+          $reports=Join-Path $work 'reports'
+          $pkg=(New-Item -ItemType Directory -Path "$work/package" -Force).FullName
+          $go=Join-Path $env:GOROOT 'bin/go.exe'
+          $version=(Get-Content VERSION -Raw).Trim()
+          if ($version -cne '0.8.2') { throw 'Unexpected VERSION' }
+          & $go build -mod=readonly -buildvcs=true -trimpath -tags=netgo "-ldflags=-s -w -X main.version=$version -X main.revision=$env:GITHUB_SHA -X main.branch=feature/ask" -o "$pkg/gobetween.exe" .
+          Push-Location src
+          try {
+            & $go build -mod=readonly -buildvcs=true -trimpath -tags=netgo "-ldflags=-s -w -H=windowsgui -X main.revision=$env:GITHUB_SHA" -o "$pkg/gobetween-approve.exe" ./cmd/gobetween-approve
+          } finally { Pop-Location }
+          @("source=$env:GITHUB_SHA","server_base=ef90b0feadb722e3e19a0aec98052c2fe0a511b4","sdk=NOT_QUALIFIED artifact 18171692250","run=$env:GITHUB_RUN_ID","CGO=0 GOAMD64=v1 GUI=-H=windowsgui") | Set-Content "$reports/build.txt"
+          & $go version -m "$pkg/gobetween.exe" | Tee-Object "$reports/server-modules.txt"
+          & $go version -m "$pkg/gobetween-approve.exe" | Tee-Object "$reports/approve-modules.txt"
+      - name: Verify PE target, embedded source, static imports and executable entry points
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          $work=Join-Path $env:RUNNER_TEMP 'gobetween-approve-win2008r2-lab'
+          $reports=Join-Path $work 'reports'
+          $pkg=Join-Path $work 'package'
+          $go=Join-Path $env:GOROOT 'bin/go.exe'
+          $checker=Join-Path $work 'check-pe.go'
+          @'
+          package main
+          import(
+              "debug/buildinfo"
+              "debug/pe"
+              "fmt"
+              "log"
+              "os"
+              "slices"
+              "strings"
+          )
+          func require(ok bool,msg string,args ...any){if !ok {log.Fatalf(msg,args...)}}
+          func main(){
+              file,profile,report:=os.Args[1],os.Args[2],os.Args[3]
+              b,e:=buildinfo.ReadFile(file);if e!=nil{log.Fatal(e)}
+              require(b.GoVersion=="go1.27.5","toolchain %s",b.GoVersion)
+              settings:=map[string]string{};for _,s:=range b.Settings{settings[s.Key]=s.Value}
+              for k,want:=range map[string]string{"GOOS":"windows","GOARCH":"amd64","GOAMD64":"v1","CGO_ENABLED":"0","vcs.revision":os.Getenv("GITHUB_SHA"),"vcs.modified":"false","-trimpath":"true","-tags":"netgo"}{
+                  require(settings[k]==want,"setting %s=%q want %q",k,settings[k],want)
+              }
+              var sub uint16=3
+              if profile=="approve"{
+                  sub=2
+                  require(len(b.Deps)==0,"unexpected third-party linked dependencies: %d",len(b.Deps))
+              }else{
+                  found:=false
+                  for _,d:=range b.Deps{
+                      if d.Path=="github.com/eric-lindau/udpfacade"{
+                          require(d.Version=="v0.0.0-20190621043444-d8c1c27add16"&&d.Replace!=nil,"wrong UDP dependency")
+                          require(d.Replace.Path=="github.com/syncguy/udpfacade"&&d.Replace.Version==d.Version&&d.Replace.Sum=="h1:RaldDWQhlpNxLYZTKSvt++E40BxdhZZo3MQJiC21Qqo=","wrong UDP replacement")
+                          found=true
+                      }
+                  }
+                  require(found,"UDP dependency not found")
+              }
+              f,e:=pe.Open(file);if e!=nil{log.Fatal(e)};defer f.Close()
+              h,ok:=f.OptionalHeader.(*pe.OptionalHeader64)
+              require(ok&&f.Machine==pe.IMAGE_FILE_MACHINE_AMD64,"wrong PE")
+              require(h.MajorOperatingSystemVersion==6&&h.MinorOperatingSystemVersion==1&&h.MajorSubsystemVersion==6&&h.MinorSubsystemVersion==1&&h.Subsystem==sub,"unexpected OS/subsystem")
+              imports,e:=f.ImportedSymbols();if e!=nil{log.Fatal(e)}
+              slices.Sort(imports)
+              require(len(imports)>0,"missing imports")
+              for _,imp:=range imports{
+                  low:=strings.ToLower(imp)
+                  require(strings.HasSuffix(low,":kernel32.dll"),"unexpected static DLL: %s",imp)
+                  for _,blocked:=range []string{"processprng","getsystemtimepreciseasfiletime","waitonaddress","wakebyaddress","getoverlappedresultex","gettemppath2"}{
+                      require(!strings.Contains(low,blocked),"post-NT6.1 static import: %s",imp)
+                  }
+              }
+              if e:=os.WriteFile(report,[]byte(strings.Join(imports,"\n")+"\n"),0644);e!=nil{log.Fatal(e)}
+              fmt.Printf("%s PE32+ AMD64 OS/subsystem=6.1 subsystem=%d imports=%d deps=%d source PASS\n",profile,sub,len(imports),len(b.Deps))
+          }
+          '@ | Set-Content -Encoding utf8 $checker
+          & $go run -mod=readonly $checker "$pkg/gobetween.exe" server "$reports/server-imports.txt" | Tee-Object "$reports/server-pe.txt"
+          & $go run -mod=readonly $checker "$pkg/gobetween-approve.exe" approve "$reports/approve-imports.txt" | Tee-Object "$reports/approve-pe.txt"
+          $check=(New-Item -ItemType Directory -Path "$work/check" -Force).FullName
+          Copy-Item src/cmd/gobetween-approve/lab/* $check
+          Push-Location $check
+          try {
+            Copy-Item approve.json.example approve.json
+            & .\lab-key.ps1
+          } finally { Pop-Location }
+          $env:LAB_PKG=$pkg
+          $env:LAB_CHECK=$check
+          $env:LAB_REPORTS=$reports
+          @'
+          from pathlib import Path
+          import os, subprocess
+          pkg=Path(os.environ["LAB_PKG"])
+          check=Path(os.environ["LAB_CHECK"])
+          reports=Path(os.environ["LAB_REPORTS"])
+          cases=[
+              ("server-version",[str(pkg/"gobetween.exe"),"--version"],0,"0.8.2"),
+              ("approve-version",[str(pkg/"gobetween-approve.exe"),"--version"],0,os.environ["GITHUB_SHA"]),
+              ("approve-check",[str(pkg/"gobetween-approve.exe"),"--check-config","--config",str(check/"approve.json")],0,"configuration and key valid"),
+              ("approve-invalid",[str(pkg/"gobetween-approve.exe"),"--check-config","--config",str(check/"missing.json")],1,"cannot open config"),
+          ]
+          for name,args,code,needle in cases:
+              p=subprocess.run(args,capture_output=True,text=True,timeout=20,cwd=check)
+              (reports/(name+".txt")).write_text(p.stdout+p.stderr,encoding="utf-8")
+              assert p.returncode==code and needle in p.stdout+p.stderr,(name,p.returncode,p.stdout,p.stderr)
+              print(name,"PASS")
+          '@ | python -
+          Remove-Item "$check/approval.key"
+      - name: Package isolated loopback lab only
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          $work=Join-Path $env:RUNNER_TEMP 'gobetween-approve-win2008r2-lab'
+          $pkg=Join-Path $work 'package'
+          $reports=Join-Path $work 'reports'
+          Copy-Item LICENSE "$pkg/LICENSE"
+          Copy-Item src/cmd/gobetween-approve/lab/* $pkg
+          $hash1=(Get-FileHash "$pkg/gobetween.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $hash2=(Get-FileHash "$pkg/gobetween-approve.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          @("$hash1  gobetween.exe","$hash2  gobetween-approve.exe") | Set-Content "$pkg/SHA256SUMS.txt"
+          @("LAB ONLY - NOT FOR PRODUCTION","source=$env:GITHUB_SHA","Go Legacy 1.27.5 amd64 v1 CGO=0, SDK NOT_QUALIFIED artifact 18171692250","Physical NT6.1/XP, visible tray, actual WTS lock/unlock, production NOT TESTED","Hidden Win32 controls and simulated lock tested on Windows Server 2022; actual TCP integration on loopback.") | Set-Content "$pkg/LAB-INFO.txt"
+          $zip=Join-Path $work "gobetween-approve-windows-amd64-NT61-LAB-$($env:GITHUB_SHA.Substring(0,12)).zip"
+          Compress-Archive -Path "$pkg/*" -DestinationPath $zip
+          $env:LAB_ZIP=$zip
+          $env:LAB_HASH1=$hash1
+          $env:LAB_HASH2=$hash2
+          @'
+          import hashlib,os,zipfile
+          with zipfile.ZipFile(os.environ["LAB_ZIP"]) as z:
+              names=["gobetween.exe","gobetween-approve.exe","LICENSE","README.md",
+                     "SHA256SUMS.txt","LAB-INFO.txt","approve.json.example","gobetween-ask.toml.example",
+                     "lab-key.ps1","lab-backend.ps1","lab-client.ps1"]
+              assert sorted(z.namelist())==sorted(names),z.namelist()
+              assert z.testzip() is None
+              for name,var in [("gobetween.exe","LAB_HASH1"),("gobetween-approve.exe","LAB_HASH2")]:
+                  assert hashlib.sha256(z.read(name)).hexdigest()==os.environ[var]
+              print("ZIP 11/11 entries, CRC and both EXE SHA256 PASS")
+          '@ | python -
+          @("gobetween.exe size=$((Get-Item "$pkg/gobetween.exe").Length) SHA256=$hash1","gobetween-approve.exe size=$((Get-Item "$pkg/gobetween-approve.exe").Length) SHA256=$hash2","ZIP size=$((Get-Item $zip).Length) SHA256=$((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant())","NT6.1 physical runtime NOT TESTED; SDK NOT_QUALIFIED") | Tee-Object "$reports/summary.txt"
+          Get-Content "$reports/summary.txt" >> $env:GITHUB_STEP_SUMMARY
+          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA -or (git status --porcelain --untracked-files=all)) { throw 'Checkout changed' }
+      - name: Upload complete laboratory ZIP after all checks
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: ${{ runner.temp }}/gobetween-approve-win2008r2-lab/gobetween-approve-windows-amd64-NT61-LAB-*.zip
+          archive: false
+          if-no-files-found: error
+      - name: Upload evidence, including failure
+        if: '!cancelled()'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: gobetween-approve-win2008r2-lab-evidence
+          path: ${{ runner.temp }}/gobetween-approve-win2008r2-lab/reports/
+          if-no-files-found: warn
