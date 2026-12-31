@@ -119,7 +119,7 @@ func runApprovalRuntime(t *testing.T,format string) {
 	metrics.Start(config.MetricsConfig{Enabled:true,Bind:"127.0.0.1:0"})
 	manager.Initialize(cfg)
 
-	dynCfg:=config.Server{Bind:dynamicBind,Protocol:"tcp",Discovery:&config.DiscoveryConfig{Kind:"static",StaticList:[]string{baddr}}}
+	dynCfg:=config.Server{Bind:dynamicBind,Protocol:"tcp",Discovery:&config.DiscoveryConfig{Kind:"static",StaticDiscoveryConfig:&config.StaticDiscoveryConfig{StaticList:[]string{baddr}}}}
 	if err:=manager.Create("dynamic",dynCfg);err!=nil {t.Fatal(err)}
 	invalid:=dynCfg
 	invalid.AccessMode="legacy"
