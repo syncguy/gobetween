@@ -1,0 +1,86 @@
+name: ASK server qualification
+on:
+  push:
+    branches: [feature/ask]
+    paths:
+      - 'src/**'
+      - 'test/**'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/ask-qualification.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qualify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+      GOFLAGS: -mod=readonly
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: |
+            go.sum
+            src/go.sum
+      - name: Existing and ASK scenarios on loopback
+        run: go test -v -count=1 -timeout=3m ./test/...
+      - name: Build all root packages
+        run: go build ./...
+      - name: Negative controls (Linux only, runner checkout)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          p1=src/server/modules/approval/approval.go
+          p2=src/server/modules/access/policy.go
+          backup1="$(mktemp)"
+          backup2="$(mktemp)"
+          cp "$p1" "$backup1"
+          cp "$p2" "$backup2"
+          trap 'cp "$backup1" "$p1"; cp "$backup2" "$p2"; rm -f "$backup1" "$backup2"' EXIT
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("src/server/modules/approval/approval.go")
+          s=p.read_text()
+          needle="\tif len(e.MAC)!=sha256.Size || !hmac.Equal(e.MAC,mac(key,direction,e.Body)) { return ErrInvalid }\n"
+          assert s.count(needle)==1
+          p.write_text(s.replace(needle,"",1))
+          PY
+          if go test -v -count=1 -run '^TestApprovalWire$' ./test > "$RUNNER_TEMP/mac-negative.log" 2>&1; then
+            cat "$RUNNER_TEMP/mac-negative.log"
+            echo "MAC negative control unexpectedly passed"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/mac-negative.log"
+          grep -F 'wrong secret accepted' "$RUNNER_TEMP/mac-negative.log"
+          cp "$backup1" "$p1"
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("src/server/modules/access/policy.go")
+          s=p.read_text()
+          needle="\t\tif l>d { d=l }\n"
+          assert s.count(needle)==1
+          p.write_text(s.replace(needle,"\t\t_ = l\n",1))
+          PY
+          if go test -v -count=1 -run '^TestStrictAccessMatrix$/^ask$/^deny$' ./test > "$RUNNER_TEMP/policy-negative.log" 2>&1; then
+            cat "$RUNNER_TEMP/policy-negative.log"
+            echo "ACL negative control unexpectedly passed"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/policy-negative.log"
+          grep -F 'got 1 want 2' "$RUNNER_TEMP/policy-negative.log"
+          echo "Both negative controls detected"
+      - name: Verify checkout unchanged
+        if: always()
+        run: git diff --exit-code
