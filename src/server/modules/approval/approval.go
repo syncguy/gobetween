@@ -157,21 +157,43 @@ func ReadResponse(r io.Reader,key Key) (Response,error) {
 	return resp,nil
 }
 
-// Client owns one process-wide bounded pool and immutable approval configuration.
+// Pool is shared by every approval endpoint in the process.
+type Pool struct {
+	pending chan struct{}
+}
+
+func NewPool(maxPending int) (*Pool, error) {
+	if maxPending < 1 || maxPending > 1024 {
+		return nil, errors.New("invalid process-wide approval limit")
+	}
+	return &Pool{pending: make(chan struct{}, maxPending)}, nil
+}
+
+// Client has immutable endpoint configuration and a shared process-wide pool.
 type Client struct {
 	address string
 	key Key
 	timeout time.Duration
 	pending chan struct{}
 }
-func NewClient(address string,key Key,timeout time.Duration,maxPending int) (*Client,error) {
-	host,p,err:=net.SplitHostPort(address)
-	port,perr:=strconv.Atoi(p)
-	if err!=nil || perr!=nil || host=="" || port<1 || port>65535 ||
-		timeout<=0 || timeout>maxTimeout || maxPending<1 || maxPending>1024 || key==(Key{}) {
-		return nil,errors.New("invalid global approval configuration")
+func NewClient(address string, key Key, timeout time.Duration, maxPending int) (*Client, error) {
+	pool, err := NewPool(maxPending)
+	if err != nil { return nil, err }
+	return NewClientWithPool(address, key, timeout, pool)
+}
+
+func ValidTimeout(timeout time.Duration) bool {
+	return timeout > 0 && timeout <= maxTimeout
+}
+
+func NewClientWithPool(address string, key Key, timeout time.Duration, pool *Pool) (*Client, error) {
+	host, p, err := net.SplitHostPort(address)
+	port, perr := strconv.Atoi(p)
+	if err != nil || perr != nil || host == "" || port < 1 || port > 65535 ||
+		!ValidTimeout(timeout) || pool == nil || key == (Key{}) {
+		return nil, errors.New("invalid approval endpoint configuration")
 	}
-	return &Client{address:address,key:key,timeout:timeout,pending:make(chan struct{},maxPending)},nil
+	return &Client{address: address, key: key, timeout: timeout, pending: pool.pending}, nil
 }
 
 // Authorize holds a pool slot for at most timeout. One random request ID and one
