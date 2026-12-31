@@ -132,6 +132,7 @@ type application struct {
 	shown *ticket
 	settled bool
 	tray,registered,locked,listenerOK bool
+	listener *listener
 	taskbarMessage uint32
 	testMode bool
 }
@@ -169,6 +170,7 @@ func inputDesktopAvailable() bool {
 	return inName!="" && strings.EqualFold(inName,"Default") && strings.EqualFold(inName,ownName)
 }
 func (a *application) refreshAvailability() {
+	if a.listener!=nil { select {case <-a.listener.done:a.listenerOK=false;default:} }
 	_,was,_,_,_:=a.b.state()
 	available:=a.registered && !a.locked && a.listenerOK && inputDesktopAvailable()
 	if available!=was { a.b.availableSet(available) }
@@ -379,7 +381,7 @@ func run(path string,check bool) error {
 	taskbar,_,_:=registerWindowMessage.Call(uintptr(unsafe.Pointer(utf16("TaskbarCreated"))))
 	a.taskbarMessage=uint32(taskbar)
 	a.initSessionNotification()
-	s:=startListener(l,gateway,key,b);defer s.Close()
+	s:=startListener(l,gateway,key,b);a.listener=s;defer s.Close()
 	if r,_,_:=setTimer.Call(a.hwnd,1,200,0);r==0 {destroyWindow.Call(a.hwnd);return errors.New("cannot create UI timer")}
 	logger.Printf("started paused; listen=%q gateway=%q revision=%q",c.Listen,gateway.String(),revision)
 	a.reveal()
