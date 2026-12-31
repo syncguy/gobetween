@@ -115,6 +115,7 @@ jobs:
           @'
           package main
           import (
+              "crypto/sha256"
               "debug/buildinfo"
               "debug/pe"
               "fmt"
@@ -154,8 +155,11 @@ jobs:
               if err!=nil { log.Fatal(err) }
               slices.Sort(imports)
               if err:=os.WriteFile(os.Args[2],[]byte(strings.Join(imports,"\n")+"\n"),0644);err!=nil { log.Fatal(err) }
-              // Same fixed SDK's known NT6.1-tested lego static import profile.
-              require(len(imports)==50,"unexpected number of static imports: %d",len(imports))
+              // Gobetween has exactly two more imports than the fixed SDK's
+              // accepted lego profile: CreateWaitableTimerA and SetThreadPriority.
+              // Microsoft documents both on Server 2003; preserve the exact list.
+              require(len(imports)==52,"unexpected number of static imports: %d",len(imports))
+              require(fmt.Sprintf("%x",sha256.Sum256([]byte(strings.Join(imports,"\n")+"\n")))=="a6fe5aba4475f8130f7e3e1639f53774ea2775cd3882d23d26f4d538479058e9","unexpected static import list")
               for _,imp:=range imports {
                   low:=strings.ToLower(imp)
                   require(strings.HasSuffix(low,":kernel32.dll"),"unexpected DLL: %s",imp)
