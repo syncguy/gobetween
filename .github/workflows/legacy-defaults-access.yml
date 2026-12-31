@@ -5,6 +5,10 @@ on:
     paths:
       - 'src/config/config.go'
       - 'src/manager/manager.go'
+      - 'go.mod'
+      - 'go.sum'
+      - 'src/go.mod'
+      - 'src/go.sum'
       - 'test/**'
       - '.github/workflows/legacy-defaults-access.yml'
   workflow_dispatch:
