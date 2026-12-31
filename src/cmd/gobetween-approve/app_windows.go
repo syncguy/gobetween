@@ -19,12 +19,22 @@ import (
 
 var revision="development"
 
+// Resolve dynamically loaded system libraries by absolute Windows directory,
+// not the executable/current directory search path. kernel32 is a KnownDLL.
+func systemDLL(name string)*syscall.LazyDLL {
+	proc:=syscall.NewLazyDLL("kernel32.dll").NewProc("GetSystemDirectoryW")
+	var path [32768]uint16
+	n,_,err:=proc.Call(uintptr(unsafe.Pointer(&path[0])),uintptr(len(path)))
+	if n==0 || n>=uintptr(len(path)){panic(fmt.Sprintf("GetSystemDirectoryW: %v",err))}
+	return syscall.NewLazyDLL(filepath.Join(syscall.UTF16ToString(path[:n]),name))
+}
+
 var (
-	user32=syscall.NewLazyDLL("user32.dll")
+	user32=systemDLL("user32.dll")
 	kernel32=syscall.NewLazyDLL("kernel32.dll")
-	gdi32=syscall.NewLazyDLL("gdi32.dll")
-	shell32=syscall.NewLazyDLL("shell32.dll")
-	wtsapi32=syscall.NewLazyDLL("wtsapi32.dll")
+	gdi32=systemDLL("gdi32.dll")
+	shell32=systemDLL("shell32.dll")
+	wtsapi32=systemDLL("wtsapi32.dll")
 
 	registerClass=user32.NewProc("RegisterClassExW")
 	createWindow=user32.NewProc("CreateWindowExW")
@@ -55,6 +65,7 @@ var (
 	trackPopupMenu=user32.NewProc("TrackPopupMenu")
 	destroyMenu=user32.NewProc("DestroyMenu")
 	getCursorPos=user32.NewProc("GetCursorPos")
+	getDoubleClickTime=user32.NewProc("GetDoubleClickTime")
 	openInputDesktop=user32.NewProc("OpenInputDesktop")
 	closeDesktop=user32.NewProc("CloseDesktop")
 	getThreadDesktop=user32.NewProc("GetThreadDesktop")
@@ -131,6 +142,7 @@ type application struct {
 	buttons map[int]uintptr
 	shown *ticket
 	settled bool
+	revealAfter time.Time
 	tray,registered,locked,listenerOK bool
 	listener *listener
 	taskbarMessage uint32
@@ -248,6 +260,14 @@ func (a *application) reveal() {
 	setForeground.Call(a.hwnd)
 	flashWindow.Call(a.hwnd,1)
 }
+func (a *application) retireDisplay() {
+	// After hiding an exhausted prompt, wait longer than a possible double-click
+	// before displaying another. Existing concurrent prompts still need Next.
+	a.shown=nil;a.settled=false
+	if !a.testMode{showWindow.Call(a.hwnd,0)}
+	ms,_,_:=getDoubleClickTime.Call()
+	a.revealAfter=time.Now().Add(time.Duration(ms+100)*time.Millisecond)
+}
 func (a *application) tick() {
 	if !a.testMode { a.refreshAvailability() }
 	armed,available,nGrant,nPending,first:=a.b.state()
@@ -259,7 +279,7 @@ func (a *application) tick() {
 	enabled(a.buttons[idRevoke],nGrant>0 || nPending>0)
 	// Never silently swap an expired/answered request for the next request:
 	// explicit Next or closing the current window releases the displayed ID.
-	if a.shown==nil && first!=nil {
+	if a.shown==nil && first!=nil && !time.Now().Before(a.revealAfter) {
 		a.shown=first;a.settled=false
 		r:=first.req
 		setText(a.details,fmt.Sprintf("Шлюз: %s\r\nПубликация: %s\r\nАдрес слушателя: %s\r\nКлиент: %s",a.gateway,r.Publication,first.scope.listener,r.Remote))
@@ -278,6 +298,11 @@ func (a *application) tick() {
 	}
 	for _,id:=range []int{idOnce,idDeny,id5,id15,id30,id60} {enabled(a.buttons[id],live)}
 	enabled(a.buttons[idNext],a.shown!=nil && a.settled)
+	if a.shown!=nil && a.settled && first==nil {
+		a.retireDisplay()
+		setText(a.details,"Нет ожидающих запросов.");setText(a.countdown,"")
+		enabled(a.buttons[idNext],false)
+	}
 }
 func (a *application) command(id int) {
 	// For explicit allow, refresh input desktop immediately, not just on timer.
@@ -335,8 +360,7 @@ func windowProc(hwnd uintptr,msg uint32,w,l uintptr) uintptr {
 		a.tick();return 0
 	case wmClose:
 		if a.shown!=nil && !a.settled {a.b.resolve(a.shown.req.ID,false,0)}
-		a.shown=nil;a.settled=false
-		showWindow.Call(a.hwnd,0);return 0
+		a.retireDisplay();return 0
 	case wmQueryEndSession: a.b.pause();return 1
 	case wmEndSession: if w!=0 {a.b.pause();destroyWindow.Call(hwnd)};return 0
 	case wmDestroy:

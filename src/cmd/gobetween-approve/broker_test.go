@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"errors"
+	"log"
+	"strings"
 	"io"
 	"net"
 	"net/netip"
@@ -104,6 +107,29 @@ func TestQueueReplayAndStaleDecision(t *testing.T) {
 	b.cancel(newp);take(t,newp,false)
 	bad:=b.submit(sampleRequest(4,"north\nsouth",r.Local,r.Remote),now.Add(time.Second));take(t,bad,false)
 	bad=b.submit(sampleRequest(5,"north",r.Local,"hostname:123"),now.Add(time.Second));take(t,bad,false)
+
+	// A clicked allow and a cached decision are not yet delivered authority;
+	// recheck the epoch and expiry at actual signing.
+	assertDeniedReply:=func(p *ticket,d decision){
+		t.Helper()
+		server,client:=net.Pipe();defer server.Close();defer client.Close()
+		k:=testKey()
+		done:=make(chan error,1);go func(){done<-b.reply(server,k,p,d)}()
+		_ = client.SetReadDeadline(time.Now().Add(time.Second))
+		resp,e:=approval.ReadResponse(client,k)
+		if e!=nil||resp.Decision!="deny"||resp.ID!=p.req.ID{t.Fatal("in-flight decision not denied",resp,e)}
+		if e:=<-done;e!=nil{t.Fatal(e)}
+	}
+	p=b.submit(sampleRequest(6,"north",r.Local,r.Remote),now.Add(time.Minute))
+	b.resolve(p.req.ID,true,5*time.Minute);d:=<-p.result
+	b.revoke();assertDeniedReply(p,d)
+	p=b.submit(sampleRequest(7,"north",r.Local,r.Remote),now.Add(time.Minute))
+	b.resolve(p.req.ID,true,5*time.Minute);take(t,p,true)
+	now=now.Add(4*time.Minute+59*time.Second)
+	p=b.submit(sampleRequest(8,"north",r.Local,r.Remote),now.Add(time.Minute))
+	d=<-p.result;if !d.allow{t.Fatal("cache missing")}
+	now=now.Add(time.Second)
+	assertDeniedReply(p,d)
 }
 
 func TestScheduleAndLock(t *testing.T) {
@@ -257,4 +283,24 @@ func TestGatewayApproveIntegration(t *testing.T) {
 	b.pause();expectDenied(dial(north))
 	if count.Load()!=3{t.Fatal("unexpected backend count",count.Load())}
 	t.Log("actual gateway + Approve: no backend before allow, cached reconnect, distinct publication, revoke and pause PASS")
+}
+
+type intentFailWriter struct{}
+func (intentFailWriter) Write(p []byte)(int,error){
+	if strings.Contains(string(p),"intent decision=allow"){return 0,errors.New("simulated disk write failure")}
+	return len(p),nil
+}
+func TestAuditFailureDenies(t *testing.T) {
+	k:=testKey()
+	b:=newBroker(3,workHours{},log.New(intentFailWriter{},"",0))
+	b.availableSet(true);if !b.arm(){t.Fatal("arm unexpectedly failed")}
+	l,e:=net.Listen("tcp","127.0.0.1:0");if e!=nil{t.Fatal(e)}
+	s:=startListener(l,netip.MustParseAddr("127.0.0.1"),k,b);defer s.Close()
+	c,e:=approval.NewClient(l.Addr().String(),k,3*time.Second,1);if e!=nil{t.Fatal(e)}
+	result:=make(chan error,1);go func(){_,e:=c.Authorize(context.Background(),"north","127.0.0.1:4444","192.0.2.10:1111");result<-e}()
+	p:=waitPending(t,b)
+	if !b.resolve(p.req.ID,true,5*time.Minute){t.Fatal("resolve")}
+	if e:=<-result;!errors.Is(e,approval.ErrDenied){t.Fatal("expected signed deny on audit failure",e)}
+	armed,_,grants,queued,_:=b.state()
+	if armed||grants!=0||queued!=0{t.Fatal("audit failure retained authority")}
 }

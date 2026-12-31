@@ -8,8 +8,10 @@ try {
         $client = $listener.AcceptTcpClient()
         try {
             Write-Host ('Backend connection accepted at ' + (Get-Date))
-            $bytes = [Text.Encoding]::ASCII.GetBytes("LAB OK\r\n".Replace('\r', [string][char]13).Replace('\n', [string][char]10))
-            $client.GetStream().Write($bytes, 0, $bytes.Length)
+            $ascii = [Text.Encoding]::ASCII
+            $bytes = $ascii.GetBytes("LAB OK`r`n")
+            $stream = $client.GetStream()
+            $stream.Write($bytes, 0, $bytes.Length)
         } finally { $client.Close() }
     }
 } finally { $listener.Stop() }

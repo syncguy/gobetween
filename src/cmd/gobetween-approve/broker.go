@@ -141,8 +141,8 @@ func newBroker(limit int,hours workHours,logger *log.Logger) *broker {
 	return &broker{now:time.Now,log:logger,hours:hours,limit:limit,
 		grants:map[routeKey]grant{},seen:map[string]time.Time{}}
 }
-func (b *broker) event(format string,args ...any) {
-	if b.log!=nil { b.log.Printf(format,args...) }
+func (b *broker) event(format string,args ...any) error {
+	if b.log!=nil { return b.log.Output(2,fmt.Sprintf(format,args...)) };return nil
 }
 func (b *broker) dropLocked(reason string) {
 	b.armed=false
@@ -161,8 +161,8 @@ func (b *broker) arm() bool {
 	b.mu.Lock(); defer b.mu.Unlock()
 	now:=b.now()
 	if !b.available || !b.hours.allows(now) { return false }
+	if b.event("armed")!=nil { b.dropLocked("audit unavailable");return false }
 	b.armed=true; b.armedYear=now.Year(); b.armedDay=now.YearDay()
-	b.event("armed")
 	return true
 }
 func (b *broker) pause() { b.mu.Lock(); defer b.mu.Unlock(); b.dropLocked("operator pause") }
@@ -294,11 +294,19 @@ func (b *broker) reply(c net.Conn,key approval.Key,p *ticket,d decision) error {
 	}
 	resp:=approval.Response{Version:approval.Version,ID:p.req.ID,Decision:"deny"}
 	if d.allow { resp.Decision="allow" }
+	// Record the intent before issuing an allow. A failed audit write cannot
+	// be treated as successful access control; invalidate every cached grant.
+	if err:=b.event("intent decision=%s reason=%q id=%q publication=%q listener=%q client=%q",resp.Decision,d.why,p.req.ID,p.scope.publication,p.scope.listener,p.scope.client);err!=nil {
+		b.dropLocked("audit unavailable")
+		d.allow=false;d.why="audit unavailable";resp.Decision="deny"
+	}
 	until:=now.Add(250*time.Millisecond)
 	if p.deadline.Before(until) { until=p.deadline }
 	if err:=c.SetWriteDeadline(until);err!=nil { return err }
 	err:=approval.WriteResponse(c,key,resp)
-	b.event("decision=%s reason=%q id=%q publication=%q listener=%q client=%q delivered=%t",resp.Decision,d.why,p.req.ID,p.scope.publication,p.scope.listener,p.scope.client,err==nil)
+	if auditErr:=b.event("delivery decision=%s reason=%q id=%q publication=%q listener=%q client=%q delivered=%t",resp.Decision,d.why,p.req.ID,p.scope.publication,p.scope.listener,p.scope.client,err==nil);auditErr!=nil {
+		b.dropLocked("audit unavailable after delivery")
+	}
 	return err
 }
 
