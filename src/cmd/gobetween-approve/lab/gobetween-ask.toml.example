@@ -1,0 +1,27 @@
+# ISOLATED LOOPBACK LAB ONLY. Do not use this file in production.
+[defaults]
+access_mode = "strict"
+
+[defaults.access]
+default = "deny"
+rules = ["ask 127.0.0.1"]
+
+[defaults.approval]
+address = "127.0.0.1:19443"
+secret_file = "approval.key"
+timeout = "30s"
+max_pending = 3
+
+[servers.lab_north]
+bind = "127.0.0.1:19410"
+protocol = "tcp"
+[servers.lab_north.discovery]
+kind = "static"
+static_list = ["127.0.0.1:19450"]
+
+[servers.lab_south]
+bind = "127.0.0.1:19411"
+protocol = "tcp"
+[servers.lab_south.discovery]
+kind = "static"
+static_list = ["127.0.0.1:19450"]
