@@ -5,12 +5,27 @@ package access
 import (
 	"encoding/binary"
 	"net"
+	"path/filepath"
+	"sync"
 	"syscall"
 	"unsafe"
 )
 
 var (
-	sendARP = syscall.NewLazyDLL("iphlpapi.dll").NewProc("SendARP")
+	systemSendARP = sync.OnceValue(func() *syscall.LazyProc {
+		// Resolve from the real system directory (not cwd/executable dir).
+		getDir := syscall.NewLazyDLL("kernel32.dll").NewProc("GetSystemDirectoryW")
+		var path [32768]uint16
+		n, _, _ := getDir.Call(uintptr(unsafe.Pointer(&path[0])), uintptr(len(path)))
+		if n == 0 || n >= uintptr(len(path)) {
+			return nil
+		}
+		proc := syscall.NewLazyDLL(filepath.Join(syscall.UTF16ToString(path[:n]), "iphlpapi.dll")).NewProc("SendARP")
+		if proc.Find() != nil {
+			return nil
+		}
+		return proc
+	})
 	// Bound concurrent Windows neighbour lookups. Exhaustion is a denial,
 	// not permission to skip the check.
 	macSlots = make(chan struct{}, 8)
@@ -36,7 +51,11 @@ func PeerMAC(conn net.Conn) net.HardwareAddr {
 	default:
 		return nil
 	}
-	if !onLinkIPv4(src, dst) || sendARP.Find() != nil {
+	if !onLinkIPv4(src, dst) {
+		return nil
+	}
+	sendARP := systemSendARP()
+	if sendARP == nil {
 		return nil
 	}
 	// IPAddr is an IPv4 address in network byte order, represented as a
