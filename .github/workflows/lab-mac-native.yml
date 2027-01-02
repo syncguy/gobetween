@@ -1,0 +1,311 @@
+name: Gobetween native MAC ACL virtual Ethernet laboratory
+on:
+  push:
+    branches: [feature/ask]
+    paths: ['.github/workflows/lab-mac-native.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  virtual-ethernet:
+    if: github.repository == 'syncguy/gobetween' && github.ref == 'refs/heads/feature/ask'
+    runs-on: windows-2022
+    timeout-minutes: 18
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Fetch the already qualified server EXE, do not rebuild
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP 'gobetween-mac-neighbour'
+          New-Item -ItemType Directory -Path "$work/evidence" -Force | Out-Null
+          $uri = 'https://api.github.com/repos/syncguy/gobetween/actions/artifacts/18451568673'
+          $headers = @{Authorization="Bearer $env:GH_TOKEN"; Accept='application/vnd.github+json'; 'X-GitHub-Api-Version'='2022-11-28'}
+          $meta = Invoke-RestMethod -Uri $uri -Headers $headers
+          if ($meta.expired -or $meta.workflow_run.id -ne 53263322732 -or $meta.workflow_run.head_sha -cne 'bbe57ff6e8dad4504cb55862d0525b5874ae443f' -or $meta.digest -cne 'sha256:299f0c9ebafe996340cf1eccf22e2019eb4f36b08554a022a56412059c519674') { throw 'Wrong artifact identity' }
+          Invoke-WebRequest -Uri "$uri/zip" -Headers $headers -OutFile "$work/server.zip" -MaximumRedirection 5
+          # Verify the newly delivered test copy, not another SHA-only acceptance.
+          if ((Get-FileHash "$work/server.zip" -Algorithm SHA256).Hash -ne '299f0c9ebafe996340cf1eccf22e2019eb4f36b08554a022a56412059c519674') { throw 'Delivered ZIP mismatch' }
+          Expand-Archive "$work/server.zip" "$work"
+          if ((Get-FileHash "$work/gobetween.exe" -Algorithm SHA256).Hash -ne '1af87001616c70550958ff3ffe6741bc9648089ede4c364b4ba8473a673a51e2') { throw 'Delivered EXE mismatch' }
+          @('source=bbe57ff6e8dad4504cb55862d0525b5874ae443f','artifact=18451568673','EXE=1af87001616c70550958ff3ffe6741bc9648089ede4c364b4ba8473a673a51e2') | Set-Content "$work/evidence/identity.txt"
+      - name: Exercise actual TCP peer and native SendARP from Windows container
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $work = Join-Path $env:RUNNER_TEMP 'gobetween-mac-neighbour'
+          @'
+          import base64, hashlib, hmac, ipaddress, json, os, pathlib, re, secrets, select, socket, struct, subprocess, time
+          
+          work = pathlib.Path(os.environ["RUNNER_TEMP"]) / "gobetween-mac-neighbour"
+          exe = work / "gobetween.exe"
+          report = work / "evidence"
+          report.mkdir(exist_ok=True)
+          container = "gb-mac-neighbour-" + os.environ["GITHUB_RUN_ID"]
+          image = "mcr.microsoft.com/windows/servercore:ltsc2022"
+          rule_name = container + "-inbound"
+          key = secrets.token_bytes(32)
+          (work / "approval.key").write_text(key.hex(), encoding="ascii")
+          
+          def run(args, timeout=60):
+              p = subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=timeout)
+              if p.returncode:
+                  raise RuntimeError(f"{args[0]} {args[1]} exit={p.returncode}: {p.stdout} {p.stderr}")
+              return p.stdout.strip()
+          
+          def encoded(script):
+              return base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+          
+          def powershell(script):
+              return ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded("$ErrorActionPreference='Stop'; " + script)]
+          
+          def peer_cmd(script):
+              return ["docker", "exec", container] + powershell(script)
+          
+          def listen():
+              s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+              s.bind(("127.0.0.1", 0))
+              s.listen(8)
+              return s
+          
+          def recv_exact(s, n):
+              out = bytearray()
+              while len(out) < n:
+                  b = s.recv(n-len(out))
+                  if not b:
+                      raise RuntimeError("truncated approval frame")
+                  out += b
+              return bytes(out)
+          
+          def tag(direction, body):
+              return hmac.digest(key, b"gobetween-approval-v1/" + direction + b"\x00" + body, "sha256")
+          
+          def compact(value):
+              return json.dumps(value, separators=(",", ":")).encode("ascii")
+          
+          def read_request(conn):
+              conn.settimeout(3)
+              n, = struct.unpack("!I", recv_exact(conn, 4))
+              assert 0 < n <= 4096, "bad request frame size"
+              env = json.loads(recv_exact(conn, n))
+              body = base64.b64decode(env["body"], validate=True)
+              assert hmac.compare_digest(base64.b64decode(env["mac"], validate=True), tag(b"request", body)), "request HMAC mismatch"
+              req = json.loads(body)
+              assert req["v"] == 1 and re.fullmatch("[0-9a-f]{32}", req["id"]), "bad request fields"
+              assert 0 < req["remaining_ms"] <= 15000, "bad approval timeout"
+              return req
+          
+          def reply(conn, req, decision):
+              body = compact(dict(v=1, id=req["id"], decision=decision))
+              frame = compact(dict(body=base64.b64encode(body).decode("ascii"), mac=base64.b64encode(tag(b"response", body)).decode("ascii")))
+              conn.sendall(struct.pack("!I", len(frame)) + frame)
+          
+          def wait_listener(proc, port):
+              # Inspect the listener without making an extra TCP connection.
+              command = f"Get-NetTCPConnection -State Listen -LocalAddress '{host_ip}' -LocalPort {port} -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess"
+              deadline = time.monotonic() + 20
+              while time.monotonic() < deadline:
+                  if proc.poll() is not None:
+                      raise RuntimeError("Gobetween stopped before bind")
+                  probe = subprocess.run(powershell(command), capture_output=True, text=True, timeout=10)
+                  if str(proc.pid) in probe.stdout.split():
+                      time.sleep(0.8)
+                      return
+                  time.sleep(0.3)
+              raise RuntimeError("Gobetween listener not ready")
+          
+          def peer_connect(port):
+              return peer_cmd(f'''
+          $c = New-Object System.Net.Sockets.TcpClient
+          try {{
+            $a = $c.BeginConnect('{host_ip}', {port}, $null, $null)
+            if (-not $a.AsyncWaitHandle.WaitOne(5000)) {{ throw 'CONNECT TIMEOUT' }}
+            $c.EndConnect($a)
+            $local = $c.Client.LocalEndPoint.ToString()
+            $s = $c.GetStream()
+            $s.ReadTimeout = 20000
+            $r = New-Object IO.StreamReader -ArgumentList $s
+            try {{
+              $line = $r.ReadLine()
+              if ($null -eq $line) {{ $state='closed' }} else {{ $state='data' }}
+            }} catch {{
+              $ex = $_.Exception
+              while ($null -ne $ex -and -not ($ex -is [Net.Sockets.SocketException])) {{ $ex=$ex.InnerException }}
+              if ($null -eq $ex -or $ex.SocketErrorCode.ToString() -notin @('ConnectionReset','ConnectionAborted','Shutdown')) {{ throw }}
+              $state='closed'; $line=$null
+            }}
+            [pscustomobject]@{{ local=$local; state=$state; line=$line }} | ConvertTo-Json -Compress
+          }} finally {{ $c.Close() }}
+          ''')
+          
+          def scenario(mode, label, mac, action, decision, port):
+              name = mode + "_" + label
+              want_data = action == "allow" and label != "wrong_mac" or decision == "allow"
+              want_ask = decision is not None
+              backend, operator = listen(), listen()
+              bport, aport = backend.getsockname()[1], operator.getsockname()[1]
+              binding = f"{action} {peer_ip}" + (f" {mac}" if mac else "")
+              config = f'''
+          [logging]
+          level = "debug"
+          output = "stdout"
+          [api]
+          enabled = false
+          [metrics]
+          enabled = false
+          [defaults]
+          access_mode = "{mode}"
+          [defaults.access]
+          default = "deny"
+          rules = ["{binding}"]
+          [defaults.approval]
+          address = "127.0.0.1:{aport}"
+          secret_file = "approval.key"
+          timeout = "15s"
+          max_pending = 3
+          [servers.{name}]
+          bind = "{host_ip}:{port}"
+          protocol = "tcp"
+          [servers.{name}.discovery]
+          kind = "static"
+          static_list = ["127.0.0.1:{bport}"]
+          '''
+              cfg = work / (name + ".toml")
+              cfg.write_text(config, encoding="ascii")
+              logfile = report / (name + ".log")
+              hits = requests = 0
+              req = None
+              client = None
+              with logfile.open("wb") as log:
+                  proc = subprocess.Popen([str(exe), "-c", str(cfg)], cwd=work, stdout=log, stderr=subprocess.STDOUT)
+                  try:
+                      wait_listener(proc, port)
+                      client = subprocess.Popen(peer_connect(port), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+                      deadline = time.monotonic() + 40
+                      while time.monotonic() < deadline:
+                          ready, _, _ = select.select([backend, operator], [], [], 0.1)
+                          if backend in ready:
+                              with backend.accept()[0] as conn:
+                                  hits += 1
+                                  assert want_data, f"{name}: unexpected backend contact"
+                                  assert not want_ask or requests == 1, f"{name}: backend before approval"
+                                  conn.sendall(b"LAB OK\r\n")
+                          if operator in ready:
+                              with operator.accept()[0] as conn:
+                                  requests += 1
+                                  assert want_ask and requests == 1, f"{name}: unexpected approval contact"
+                                  assert hits == 0, f"{name}: backend before authorization"
+                                  req = read_request(conn)
+                                  assert req["publication"] == name and req["local"] == f"{host_ip}:{port}", "wrong publication/listener"
+                                  assert req["remote"].startswith(peer_ip + ":"), "wrong approval source"
+                                  # Wait briefly with the authenticated request outstanding.
+                                  assert not select.select([backend], [], [], 0.3)[0], "backend opened before signed reply"
+                                  reply(conn, req, decision)
+                          if client.poll() is not None:
+                              # Ensure no late backend/operator hit appeared after client exit.
+                              assert not select.select([backend,operator],[],[],0.25)[0], "late unexpected connection"
+                              break
+                          if proc.poll() is not None:
+                              raise RuntimeError("Gobetween stopped during test")
+                      else:
+                          raise RuntimeError(f"{name}: client did not finish")
+                      out, err = client.communicate(timeout=5)
+                      assert client.returncode == 0, f"{name}: TCP client failed: {out} {err}"
+                      result = json.loads(out.strip())
+                      assert result["local"].startswith(peer_ip + ":"), f"{name}: no distinct real peer: {result}"
+                      if req:
+                          assert req["remote"] == result["local"], "source socket mismatch"
+                      assert hits == int(want_data) and requests == int(want_ask), (name, hits, requests)
+                      assert result["state"] == ("data" if want_data else "closed"), (name, result)
+                      assert result["line"] == ("LAB OK" if want_data else None), (name, result)
+                  finally:
+                      if client and client.poll() is None:
+                          client.kill(); client.communicate(timeout=5)
+                      if proc.poll() is None:
+                          proc.terminate(); proc.wait(timeout=5)
+                      backend.close(); operator.close()
+              logs = logfile.read_text(encoding="utf-8", errors="replace")
+              print(logs, flush=True)
+              if want_data:
+                  assert "Begin " + result["local"] in logs, f"{name}: actual source not in backend log"
+              if want_ask:
+                  assert "Approval requested for " + name + " from " + result["local"] in logs
+                  if decision == "allow":
+                      assert "Approval granted for " + name in logs
+                  else:
+                      assert "Approval not granted for " + name in logs
+              if not want_data and not want_ask:
+                  assert ("Access denied for " + name + " from " + result["local"] in logs or
+                          "Client disallowed to connect " + result["local"] in logs), f"{name}: missing explicit ACL denial"
+              row = dict(mode=mode, case=label, outcome="PASS", client=result, backend_hits=hits, approval_hits=requests, signed_decision=decision, rule=binding)
+              print("CASE_PASS " + json.dumps(row), flush=True)
+              return row
+          
+          results = []
+          try:
+              print(run(["docker", "info", "--format", "{{.OSType}}"]))
+              assert run(["docker","info","--format","{{.OSType}}"]) == "windows"
+              # No image download and no external network or published ports.
+              image_id = run(["docker", "image", "inspect", image, "--format", "{{.Id}}"])
+              print("cached Windows container image", image_id, flush=True)
+              run(["docker", "run", "--pull=never", "--isolation=process", "--network", "nat", "-d", "--name", container, image, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 900"], 120)
+              info = json.loads(run(["docker", "inspect", container]))[0]
+              assert info["HostConfig"]["Isolation"] == "process"
+              nat = info["NetworkSettings"]["Networks"]["nat"]
+              peer_ip, host_ip = nat["IPAddress"], nat["Gateway"]
+              peer, host = ipaddress.IPv4Address(peer_ip), ipaddress.IPv4Address(host_ip)
+              subnet = ipaddress.IPv4Network(f"{peer_ip}/{nat['IPPrefixLen']}", strict=False)
+              assert peer != host and not peer.is_loopback and not host.is_loopback and host in subnet, "no distinct on-link IPv4 peer"
+              raw = run(peer_cmd(f'''
+          $n = @([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object {{ @($_.GetIPProperties().UnicastAddresses | Where-Object {{ $_.Address.ToString() -eq '{peer_ip}' }}).Count -gt 0 }})
+          if ($n.Count -ne 1) {{ throw 'cannot identify container adapter' }}
+          [pscustomobject]@{{ ip='{peer_ip}'; mac=$n[0].GetPhysicalAddress().ToString(); status=$n[0].OperationalStatus.ToString() }} | ConvertTo-Json -Compress
+          '''), 40)
+              identity = json.loads(raw)
+              actual = identity["mac"].lower()
+              assert identity["ip"] == peer_ip and identity["status"] == "Up"
+              assert re.fullmatch("[0-9a-f]{12}", actual) and actual != "000000000000" and not (int(actual[:2],16)&1)
+              good = ":".join(actual[i:i+2] for i in range(0,12,2))
+              if nat.get("MacAddress"):
+                  assert nat["MacAddress"].lower().replace(":","").replace("-","") == actual, "Docker/container MAC mismatch"
+              wrong = good[:-2] + f"{int(good[-2:],16)^1:02x}"
+              host_if = json.loads(run(powershell(f"Get-NetIPAddress -AddressFamily IPv4 -IPAddress '{host_ip}' | Select-Object IPAddress,PrefixLength,InterfaceIndex,InterfaceAlias | ConvertTo-Json -Compress")))
+              assert isinstance(host_if,dict) and host_if["IPAddress"] == host_ip
+              assert peer in ipaddress.IPv4Network(f"{host_ip}/{host_if['PrefixLength']}",strict=False)
+              topology = dict(container=identity, docker_ip=peer_ip, docker_gateway=host_ip, docker_mac=nat.get("MacAddress"), host_adapter=host_if, wrong_config_mac=wrong, image=image_id, os=os.environ.get("ImageOS"), os_version=run(powershell("[Environment]::OSVersion.Version.ToString()")))
+              print("TOPOLOGY " + json.dumps(topology), flush=True)
+              (report/"topology.json").write_text(json.dumps(topology,indent=2))
+              run(powershell(f"New-NetFirewallRule -Name '{rule_name}' -DisplayName '{rule_name}' -Direction Inbound -Protocol TCP -Action Allow -LocalAddress '{host_ip}' -RemoteAddress '{peer_ip}' -LocalPort 19410-19421 | Out-Null"))
+              port=19410
+              for mode in ("legacy","strict"):
+                  for label, mac, action, decision in (
+                      ("ip_only",None,"allow",None),
+                      ("correct_mac",good,"allow",None),
+                      ("wrong_mac",wrong,"allow",None),
+                      ("ask_correct",good,"ask","allow"),
+                      ("ask_wrong",wrong,"ask",None),
+                      ("ask_denied",good,"ask","deny"),
+                  ):
+                      results.append(scenario(mode,label,mac,action,decision,port))
+                      (report/"results.json").write_text(json.dumps(results,indent=2))
+                      port+=1
+              assert len(results)==12
+              print("NATIVE_VIRTUAL_ETHERNET_MAC_ACL 12/12 PASS", flush=True)
+              print("NT6.1 physical Ethernet remains NOT TESTED", flush=True)
+          finally:
+              (work/"approval.key").unlink(missing_ok=True)
+              subprocess.run(powershell(f"Remove-NetFirewallRule -Name '{rule_name}' -ErrorAction SilentlyContinue"), capture_output=True, timeout=30)
+              subprocess.run(["docker","rm","-f",container], capture_output=True, timeout=40)
+          '@ | Set-Content -Encoding utf8 "$work/check-native.py"
+          python -u "$work/check-native.py"
+      - name: Upload laboratory evidence
+        if: '!cancelled()'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: gobetween-native-mac-ethernet-evidence
+          path: ${{ runner.temp }}/gobetween-mac-neighbour/evidence/
+          if-no-files-found: error
