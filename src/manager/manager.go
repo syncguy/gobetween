@@ -10,6 +10,7 @@ import (
 	"errors"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -90,7 +91,7 @@ func initApproval(cfg config.Config) error {
 	approvals = nil
 	switch cfg.Defaults.AccessMode {
 	case "", "legacy":
-		if access.HasAskRule(cfg.Defaults.Access) {
+		if access.HasAskRule(cfg.Defaults.Access) || access.HasMACRule(cfg.Defaults.Access) {
 			if _, err := access.NewLegacyPolicy(cfg.Defaults.Access, false); err != nil { return err }
 		}
 	case "strict":
@@ -271,13 +272,20 @@ func create(name string, cfg config.Server, fromFile bool) error {
 	}
 	explicitLocal := cfg.Access != nil
 	globalAsk := access.HasAskRule(defaults.Access)
+	globalMAC := access.HasMACRule(defaults.Access)
+	// A different local legacy ACL cannot silently remove a global MAC guard.
+	// An identical inherited ACL is allowed (e.g. a dumped configuration).
+	if !strictAccess && globalMAC && explicitLocal &&
+		(cfg.Access.Default != defaults.Access.Default || !slices.Equal(cfg.Access.Rules, defaults.Access.Rules)) {
+		return errors.New("global MAC access with different local access requires strict mode")
+	}
 	// Never silently override a newly introduced global ASK with a local ACL
 	// using an implicit legacy mode. Existing configurations without ASK retain
 	// their original behaviour; explicit legacy allows replacement as before.
 	if !strictAccess && defaults.AccessMode == "" && globalAsk && explicitLocal {
 		return errors.New("global ask with local access requires explicit defaults.access_mode")
 	}
-	if !strictAccess && !explicitLocal && (fromFile || globalAsk) && defaults.Access != nil {
+	if !strictAccess && !explicitLocal && (fromFile || globalAsk || globalMAC) && defaults.Access != nil {
 		cfg.Access = defaults.Access
 	}
 	c, err := prepareConfig(name, cfg, defaults)
@@ -288,7 +296,7 @@ func create(name string, cfg config.Server, fromFile bool) error {
 	var policy *access.Policy
 	if strictAccess {
 		policy, err = access.NewPolicy(defaults.Access, c.Access, c.Protocol == "udp")
-	} else if access.HasAskRule(c.Access) {
+	} else if access.HasAskRule(c.Access) || access.HasMACRule(c.Access) {
 		policy, err = access.NewLegacyPolicy(c.Access, c.Protocol == "udp" && explicitLocal)
 	}
 	if err != nil { return err }
