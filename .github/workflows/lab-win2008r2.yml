@@ -1,7 +1,7 @@
-name: Gobetween laboratory Windows Server 2008 R2 x64
+name: Gobetween ASK server MAC guard laboratory NT6.1 x64
 on:
   push:
-    branches: [win2008r2]
+    branches: [feature/ask]
     paths: ['.github/workflows/lab-win2008r2.yml']
   workflow_dispatch:
 permissions:
@@ -19,7 +19,7 @@ env:
   GOFLAGS: "-mod=readonly"
 jobs:
   lab:
-    if: github.repository == 'syncguy/gobetween' && github.ref == 'refs/heads/win2008r2'
+    if: github.repository == 'syncguy/gobetween' && github.ref == 'refs/heads/feature/ask'
     runs-on: windows-2022
     timeout-minutes: 30
     defaults:
@@ -75,7 +75,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Test and build the unchanged Gobetween source with the pinned SDK
+      - name: Test MAC guard and build Gobetween with the pinned SDK
         run: |
           $ErrorActionPreference='Stop'
           $PSNativeCommandUseErrorActionPreference=$true
@@ -84,8 +84,9 @@ jobs:
           $pkg=(New-Item -ItemType Directory -Path "$work/package" -Force).FullName
           function Assert-CleanCheckout {
             if ((git rev-parse HEAD) -cne $env:GITHUB_SHA -or (git status --porcelain --untracked-files=all)) { throw 'Checkout identity or cleanliness mismatch' }
-            $changed=@(git diff --name-only 4bf09e087380cab83d67ba842c82d5fae882f422 HEAD)
-            if ($changed.Count -ne 1 -or $changed[0] -cne '.github/workflows/lab-win2008r2.yml') { throw 'Unexpected source changes since qualified commit' }
+            $changed=@(git diff --name-only 5a75ce2964d15f8caacb5efa98ff62073e5ef507 HEAD)
+            $expected=@('.github/workflows/ask-qualification.yml','.github/workflows/lab-win2008r2.yml','README.md','src/manager/manager.go','src/server/modules/access/access.go','src/server/modules/access/peer_mac_other.go','src/server/modules/access/peer_mac_windows.go','src/server/modules/access/peer_mac_windows_test.go','src/server/modules/access/policy.go','src/server/modules/access/rule.go','src/server/tcp/server.go','test/mac_access_test.go')
+            if (Compare-Object ($changed | Sort-Object) ($expected | Sort-Object)) { throw 'Unexpected paths since Approve v1.2 laboratory baseline' }
           }
           Assert-CleanCheckout
           $go=Join-Path $env:GOROOT 'bin/go.exe'
@@ -93,13 +94,16 @@ jobs:
           $version=(Get-Content VERSION -Raw).Trim()
           if ($version -cne '0.8.2') { throw 'Unexpected VERSION' }
           $exe=Join-Path $pkg 'gobetween.exe'
-          $flags=@('-mod=readonly','-buildvcs=true','-trimpath','-tags=netgo',"-ldflags=-s -w -X main.version=$version -X main.revision=$env:GITHUB_SHA -X main.branch=win2008r2")
-          @("source=$env:GITHUB_SHA","baseline=4bf09e087380cab83d67ba842c82d5fae882f422","sdk=NOT_QUALIFIED artifact 18171692250","run=$env:GITHUB_RUN_ID","flags=$flags") | Set-Content "$reports/build.txt"
-          & $go test -mod=readonly -tags=netgo -v -count=1 -timeout=3m ./test/... | Tee-Object "$reports/tests.txt"
+          $flags=@('-mod=readonly','-buildvcs=true','-trimpath','-tags=netgo',"-ldflags=-s -w -X main.version=$version -X main.revision=$env:GITHUB_SHA -X main.branch=feature/ask")
+          @("source=$env:GITHUB_SHA","baseline=5a75ce2964d15f8caacb5efa98ff62073e5ef507","sdk=NOT_QUALIFIED artifact 18171692250","run=$env:GITHUB_RUN_ID","flags=$flags") | Set-Content "$reports/build.txt"
+          & $go test -mod=readonly -tags=netgo -v -count=1 -timeout=3m ./test/... github.com/yyyar/gobetween/server/modules/access | Tee-Object "$reports/tests.txt"
           $passed=@(Select-String -Path "$reports/tests.txt" -Pattern '^\s*--- PASS: TestLegacyDefaultsAccess/(toml|json)/[a-z_]+')
           if ($passed.Count -ne 16 -or @($passed | ForEach-Object { ($_.Line.Trim() -split ' ')[2] } | Sort-Object -Unique).Count -ne 16) { throw 'Expected 16 distinct legacy ACL scenarios' }
           $ready=@(Select-String -Path "$reports/tests.txt" -SimpleMatch 'backend discovery ready: one backend')
           if ($ready.Count -ne 16) { throw 'Backend readiness count mismatch' }
+          $mac=@(Select-String -Path "$reports/tests.txt" -Pattern '^\s*--- PASS: TestMACRuntime/(legacy|strict)/(toml|json)/(allow|ask) ')
+          if ($mac.Count -ne 8 -or @($mac | ForEach-Object { ($_.Line.Trim() -split ' ')[2] } | Sort-Object -Unique).Count -ne 8) { throw 'Expected 8 distinct MAC runtime scenarios' }
+          if (-not (Select-String -Path "$reports/tests.txt" -Pattern '^--- PASS: TestMACPolicy ') -or -not (Select-String -Path "$reports/tests.txt" -SimpleMatch 'System-directory SendARP resolved; loopback fail-closed')) { throw 'MAC policy or Windows API smoke missing' }
           & $go build @flags -o $exe .
           & $go version -m $exe | Tee-Object "$reports/modules.txt"
           Assert-CleanCheckout
@@ -202,8 +206,8 @@ jobs:
           Copy-Item README.md "$pkg/README.md"
           $hash=(Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  gobetween.exe" | Set-Content "$pkg/SHA256SUMS.txt"
-          @("LAB ONLY - NOT FOR PRODUCTION","Gobetween 0.8.2","source=$env:GITHUB_SHA","Go Legacy 1.27.5 amd64 v1 CGO=0 (SDK NOT_QUALIFIED, artifact 18171692250)","NT 6.1 physical runtime NOT TESTED; start/help only on runner, ACL test fixtures only.","No production config; no installation or service changes.") | Set-Content "$pkg/LAB-INFO.txt"
-          $zip=Join-Path $work "gobetween-0.8.2-windows-amd64-NT61-LAB-$($env:GITHUB_SHA.Substring(0,12)).zip"
+          @("LAB ONLY - NOT FOR PRODUCTION","Gobetween 0.8.2 optional IPv4/MAC ACL (ASK server only)","source=$env:GITHUB_SHA","Go Legacy 1.27.5 amd64 v1 CGO=0 (SDK NOT_QUALIFIED, artifact 18171692250)","NT 6.1 physical runtime and positive Ethernet SendARP mapping NOT TESTED; loopback ACL fixtures only.","No production config; no installation or service changes.") | Set-Content "$pkg/LAB-INFO.txt"
+          $zip=Join-Path $work "gobetween-ask-mac-windows-amd64-NT61-LAB-$($env:GITHUB_SHA.Substring(0,12)).zip"
           Compress-Archive -Path "$pkg/*" -DestinationPath $zip
           & python -m zipfile -t $zip
           $env:LAB_ZIP=$zip
@@ -222,13 +226,13 @@ jobs:
       - name: Upload laboratory ZIP after all checks
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          path: ${{ runner.temp }}/gobetween-win2008r2-lab/gobetween-0.8.2-windows-amd64-NT61-LAB-*.zip
+          path: ${{ runner.temp }}/gobetween-win2008r2-lab/gobetween-ask-mac-windows-amd64-NT61-LAB-*.zip
           archive: false
           if-no-files-found: error
       - name: Upload evidence, including any blocker
         if: '!cancelled()'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: gobetween-win2008r2-lab-evidence
+          name: gobetween-ask-mac-nt61-lab-evidence
           path: ${{ runner.temp }}/gobetween-win2008r2-lab/reports/
           if-no-files-found: warn
