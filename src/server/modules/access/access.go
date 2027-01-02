@@ -60,11 +60,30 @@ func NewAccess(cfg *config.AccessConfig) (*Access, error) {
  */
 func (this *Access) Allows(ip *net.IP) bool {
 
+	return this.AllowsWithMAC(ip, nil)
+}
+
+// AllowsWithMAC preserves first-match IP policy. MAC bindings are mandatory
+// guards and may not be bypassed by another matching allow.
+func (this *Access) AllowsWithMAC(ip *net.IP, lookup MACLookup) bool {
+	if ip == nil || len(*ip) == 0 {
+		return false
+	}
+	allowed := this.AllowDefault
 	for _, r := range this.Rules {
 		if r.Matches(ip) {
-			return r.Allows()
+			allowed = r.Allows()
+			break
 		}
 	}
-
-	return this.AllowDefault
+	if !allowed {
+		return false
+	}
+	cached := memoMAC(lookup)
+	for _, r := range this.Rules {
+		if !r.macMatches(ip, cached) {
+			return false
+		}
+	}
+	return true
 }
