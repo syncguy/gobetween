@@ -9,6 +9,7 @@ on:
       - 'go.mod'
       - 'go.sum'
       - '.github/workflows/ask-qualification.yml'
+      - '.github/workflows/lab-win2008r2.yml'
   workflow_dispatch:
 concurrency:
   group: ask-qualification-${{ github.ref }}
@@ -96,11 +97,7 @@ jobs:
           assert s.count(needle)==1
           p.write_text(s.replace(needle,"return true",1))
           PY
-          if go test -v -count=1 -run '^TestMACPolicy$/^legacy-ip$/^mismatch
-      - name: Verify checkout unchanged
-        if: always()
-        run: git diff --exit-code
- ./test > "$RUNNER_TEMP/ip-mac-negative.log" 2>&1; then
+          if go test -v -count=1 -run '^TestMACPolicy$/^legacy-ip$/^mismatch$' ./test > "$RUNNER_TEMP/ip-mac-negative.log" 2>&1; then
             cat "$RUNNER_TEMP/ip-mac-negative.log"
             echo "IP-MAC bypass negative control unexpectedly passed"
             exit 1
