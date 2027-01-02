@@ -285,7 +285,8 @@ func (this *Server) wrap(conn net.Conn, sniEnabled bool) {
 	if this.admissionCtx.Err() != nil { _ = conn.Close(); return }
 	addr, ok := conn.RemoteAddr().(*net.TCPAddr)
 	if !ok { _ = conn.Close(); return }
-	switch this.policy.Decide(&addr.IP) {
+	lookup := func() net.HardwareAddr { return access.PeerMAC(conn) }
+	switch this.policy.DecideWithMAC(&addr.IP, lookup) {
 	case access.Allow:
 	case access.Ask:
 		log.Info("Approval requested for ", this.name, " from ", addr)
@@ -295,9 +296,17 @@ func (this *Server) wrap(conn net.Conn, sniEnabled bool) {
 			_ = conn.Close()
 			return
 		}
+		// Re-evaluate after the operator waits, including a fresh MAC lookup
+		// for any qualified IP. An old approval must not bypass the guard.
+		if this.policy.DecideWithMAC(&addr.IP, lookup) != access.Ask {
+			log.Info("Access denied after approval for ", this.name, " from ", addr)
+			_ = conn.Close()
+			return
+		}
 		next.deadline = deadline
 		log.Info("Approval granted for ", this.name, " from ", addr)
 	default:
+		log.Info("Access denied for ", this.name, " from ", addr)
 		_ = conn.Close()
 		return
 	}
@@ -363,7 +372,7 @@ func (this *Server) handle(ctx *core.TcpContext) {
 
 	/* Check legacy access if needed. Strict admission already happened in wrap. */
 	if this.access != nil {
-		if !this.access.Allows(&clientConn.RemoteAddr().(*net.TCPAddr).IP) {
+		if !this.access.AllowsWithMAC(&clientConn.RemoteAddr().(*net.TCPAddr).IP, func() net.HardwareAddr { return access.PeerMAC(clientConn) }) {
 			log.Debug("Client disallowed to connect ", clientConn.RemoteAddr())
 			clientConn.Close()
 			return
