@@ -72,6 +72,27 @@
 * [Read Configuration Reference](https://github.com/yyyar/gobetween/wiki)
 * Execute `gobetween --help` for full help on all available commands and options.
 
+
+### Optional IPv4/MAC access guard (feature/ask laboratory branch)
+
+For Windows TCP publications in a directly connected IPv4 Ethernet segment:
+
+```toml
+[defaults.access]
+default = "deny"
+rules = [
+  "allow 192.0.2.10 00:11:22:33:44:55",
+  "allow 192.0.2.11",
+  "ask 192.0.2.20 00:11:22:33:44:66",
+]
+```
+
+The optional third token is an exact six-byte unicast Ethernet MAC on an exact IPv4 rule (not CIDR, IPv6, or deny). IP-only syntax and ordinary first-match decisions remain unchanged. A qualifying MAC is an additional mandatory condition, including when another overlapping allow matches first; if any binding fails, the connection is denied. Use ASK before broader allow rules when ASK is intended. ASK also needs an approval endpoint. Both legacy and strict policies support the guard; for global MAC rules, a different local ACL is rejected in legacy mode (use strict composition instead). API-created publications inherit the global guard.
+
+The Windows resolver uses the actual TCP local/remote addresses and `SendARP` from the Windows system directory. It is called only for a would-be allow/ask with a matching MAC binding and rechecked after ASK. No lookup, mismatch, nonlocal route, IPv6, loopback, unsupported OS or exhausted lookup capacity means denial for a matching bound IP. UDP cannot gain admission through a MAC-qualified rule. Other IP-only rules remain independent; no ARP cache is flushed.
+
+This is an additional check against simple IP reassignment in an internal segment, **not device authentication**. ARP can be stale or spoofed; the MAC can also be spoofed. Routed peers' original MAC addresses are not visible. Prefer switch-enforced IP/MAC/port binding or cryptographic machine identity for stronger assurance. A physical two-host test is required before operational use.
+
 ## Hacking
 
 * Install Go 1.24+ https://golang.org/
